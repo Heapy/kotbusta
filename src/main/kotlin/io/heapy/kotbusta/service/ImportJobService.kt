@@ -6,6 +6,7 @@ import io.heapy.kotbusta.model.ImportJob.JobStatus.FAILED
 import io.heapy.kotbusta.model.ImportJob.JobStatus.RUNNING
 import io.heapy.kotbusta.model.ImportStats
 import io.heapy.kotbusta.parser.InpxParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -18,6 +19,7 @@ class ImportJobService(
     private val booksDataPath: Path,
     private val inpxParser: InpxParser,
     private val bookSearchService: BookSearchService,
+    private val requestFeaturedRefresh: (() -> Unit)? = null,
 ) {
     private val stats = AtomicReference(ImportStats())
     private val jobRunning = AtomicBoolean(false)
@@ -36,14 +38,6 @@ class ImportJobService(
         return started
     }
 
-    private fun stopJob(): Boolean {
-        return jobRunning
-            .compareAndSet(
-                expectedValue = true,
-                newValue = false,
-            )
-    }
-
     fun stats(): ImportStats = stats.load()
 
     fun startImport(applicationScope: CoroutineScope): Boolean {
@@ -53,16 +47,19 @@ class ImportJobService(
                 jobStats.status.store(RUNNING)
                 try {
                     startDataImport(jobStats)
-                    bookSearchService.scheduleRebuild(applicationScope)
                     jobStats.status.store(COMPLETED)
                     jobStats.completedAt.store(Clock.System.now())
-                    jobStats.addMessage("Import completed successfully! Lucene index rebuild scheduled.")
-                    val _ = stopJob()
+                    jobStats.addMessage("Import completed successfully. Rebuilding the Lucene index.")
                 } catch (e: Exception) {
                     jobStats.status.store(FAILED)
                     jobStats.addMessage("Error importing data: ${e.message}", e)
-                    val _ = stopJob()
+                    if (e is CancellationException) throw e
+                    return@launch
+                } finally {
+                    jobRunning.store(false)
                 }
+
+                rebuildAfterImport(jobStats)
             }
             true
         } else {
@@ -73,6 +70,24 @@ class ImportJobService(
 
     suspend fun startDataImport(jobStats: ImportStats) {
         inpxParser.parseAndImport(booksDataPath, jobStats)
+    }
+
+    private suspend fun rebuildAfterImport(jobStats: ImportStats) {
+        // The catalog has committed. LiveLib must match against the new index,
+        // even if another rebuild was already running when the import finished.
+        try {
+            bookSearchService.rebuildNow()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            jobStats.addMessage("Catalog imported, but Lucene index rebuild failed: ${e.message}", e)
+            return
+        }
+
+        requestFeaturedRefresh?.let { refresh ->
+            refresh()
+            jobStats.addMessage("Lucene index rebuilt. LiveLib refresh requested.")
+        }
     }
 
     private companion object : Logger()

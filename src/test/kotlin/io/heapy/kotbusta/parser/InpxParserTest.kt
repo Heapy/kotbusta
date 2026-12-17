@@ -1,6 +1,10 @@
 package io.heapy.kotbusta.parser
 
 import io.heapy.kotbusta.ApplicationModule
+import io.heapy.kotbusta.dao.FeaturedBookInsert
+import io.heapy.kotbusta.dao.LIVELIB_TOP_SOURCE
+import io.heapy.kotbusta.dao.getFeaturedBooks
+import io.heapy.kotbusta.dao.replaceFeaturedBooks
 import io.heapy.kotbusta.database.TransactionProvider
 import io.heapy.kotbusta.database.TransactionType.READ_ONLY
 import io.heapy.kotbusta.database.TransactionType.READ_WRITE
@@ -10,6 +14,7 @@ import io.heapy.kotbusta.jooq.tables.references.BOOK_AUTHORS
 import io.heapy.kotbusta.jooq.tables.references.BOOK_GENRES
 import io.heapy.kotbusta.jooq.tables.references.BOOKS
 import io.heapy.kotbusta.jooq.tables.references.BOOK_ENRICHMENT
+import io.heapy.kotbusta.jooq.tables.references.FEATURED_BOOKS
 import io.heapy.kotbusta.jooq.tables.references.GENRES
 import io.heapy.kotbusta.model.ImportStats
 import io.heapy.kotbusta.test.DatabaseExtension
@@ -24,6 +29,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.time.Instant
 
 @ExtendWith(DatabaseExtension::class)
 class InpxParserTest {
@@ -46,6 +52,51 @@ class InpxParserTest {
         parser.parseAndImport(booksDir, ImportStats())
         assertEquals(firstSnapshot, syntheticTitles(tx))
         assertEquals(3, countSynthetic(tx))
+    }
+
+    @Test
+    fun `refresh keeps LiveLib ratings only for unchanged books`(
+        applicationModule: ApplicationModule,
+    ) = runBlocking {
+        val tx = applicationModule.transactionProvider.value
+        val parser = applicationModule.inpxParser.value
+        val booksDir = applicationModule.booksDataPath.value
+        val original = (1..7).map { book(9000 + it, "Title $it") }
+        writeInpx(booksDir, original)
+        parser.parseAndImport(booksDir, ImportStats())
+
+        tx.transaction(READ_WRITE) {
+            replaceFeaturedBooks(
+                source = LIVELIB_TOP_SOURCE,
+                fetchedAt = Instant.parse("2026-03-01T10:00:00Z"),
+                items = original.mapIndexed { rank, book ->
+                    FeaturedBookInsert(book.id, book.title, book.author, 5.0 - rank * 0.25, rank + 1)
+                },
+            )
+        }
+
+        suspend fun snapshot() = tx.transaction(READ_ONLY) {
+            useTx { dsl ->
+                dsl.selectFrom(FEATURED_BOOKS)
+                    .orderBy(FEATURED_BOOKS.SOURCE_RANK)
+                    .fetch()
+                    .map { it.intoMap() }
+            }
+        }
+
+        val before = snapshot()
+        assertEquals(7, before.size)
+        parser.parseAndImport(booksDir, ImportStats())
+        assertEquals(before, snapshot())
+
+        writeInpx(booksDir, original.take(5) + book(9006, "Different title") + book(9008, "New book"))
+        parser.parseAndImport(booksDir, ImportStats())
+        assertEquals(before.take(5), snapshot())
+        val featured = tx.transaction(READ_ONLY) {
+            getFeaturedBooks(LIVELIB_TOP_SOURCE, limit = 40)
+        }
+        assertEquals((9001..9005).toList(), featured.map { it.id })
+        assertEquals(listOf(5.0, 4.75, 4.5, 4.25, 4.0), featured.map { it.rating })
     }
 
     @Test

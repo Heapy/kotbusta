@@ -1,13 +1,20 @@
 package io.heapy.kotbusta.service
 
 import io.heapy.kotbusta.ApplicationModule
+import io.heapy.kotbusta.database.TransactionContext
+import io.heapy.kotbusta.database.TransactionProvider
+import io.heapy.kotbusta.database.TransactionType
 import io.heapy.kotbusta.database.TransactionType.READ_WRITE
 import io.heapy.kotbusta.database.useTx
 import io.heapy.kotbusta.jooq.tables.references.BOOK_ENRICHMENT
+import io.heapy.kotbusta.jooq.tables.references.BOOKS
 import io.heapy.kotbusta.model.SearchQuery
 import io.heapy.kotbusta.test.DatabaseExtension
 import io.heapy.kotbusta.test.FakeEmbeddingService
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -16,6 +23,47 @@ import java.nio.file.Files
 
 @ExtendWith(DatabaseExtension::class)
 class LuceneBookSearchServiceTest {
+    @Test
+    fun `post-import rebuild returns before queued enrichment rebuilds finish`(
+        applicationModule: ApplicationModule,
+    ) = runBlocking {
+        val tx = applicationModule.transactionProvider.value
+        // An empty catalog takes exactly one page read per rebuild.
+        tx.transaction(READ_WRITE) {
+            val _ = useTx { it.deleteFrom(BOOKS).execute() }
+        }
+        val started = Channel<Unit>()
+        val proceed = Channel<Unit>()
+        val gatedReads = object : TransactionProvider {
+            override suspend fun <T> transaction(
+                type: TransactionType,
+                block: suspend context(TransactionContext) () -> T,
+            ): T {
+                started.send(Unit)
+                proceed.receive()
+                return tx.transaction(type, block)
+            }
+        }
+        val index = LuceneBookSearchService(gatedReads, applicationModule.luceneIndexPath.value)
+
+        try {
+            withTimeout(5_000) {
+                val imported = async { index.rebuildNow() }
+                started.receive()
+                repeat(3) { index.scheduleRebuild(this) }
+                proceed.send(Unit)
+
+                // One follow-up rebuild, independent of the import's completion.
+                started.receive()
+                imported.await()
+                proceed.send(Unit)
+            }
+            assertEquals(SearchIndexState.READY, index.state())
+        } finally {
+            index.close()
+        }
+    }
+
     @Test
     fun `rebuild handles catalogs larger than one SQLite lookup batch`(
         applicationModule: ApplicationModule,

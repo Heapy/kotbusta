@@ -496,6 +496,16 @@ class InpxParser(
 
     context(_: TransactionContext)
     private fun swapLiveCatalog(staging: StagingTables): Unit = useTx { dsl ->
+        // DELETE FROM BOOKS cascades to FEATURED_BOOKS, even for IDs we reinsert.
+        // Keep surviving matches visible until LiveLib supplies a new snapshot.
+        dsl.execute(
+            """
+            CREATE TEMP TABLE retained_featured_books AS
+            SELECT f.* FROM FEATURED_BOOKS f
+            JOIN BOOKS old ON old.ID = f.BOOK_ID
+            JOIN ${staging.books} b ON b.ID = f.BOOK_ID AND b.TITLE = old.TITLE
+            """.trimIndent(),
+        )
         dsl.execute("DELETE FROM BOOK_AUTHORS")
         dsl.execute("DELETE FROM BOOK_GENRES")
         dsl.execute("DELETE FROM BOOKS")
@@ -517,8 +527,9 @@ class InpxParser(
             """.trimIndent(),
         )
         dsl.execute("INSERT INTO BOOK_AUTHORS (BOOK_ID, AUTHOR_ID) SELECT BOOK_ID, AUTHOR_ID FROM ${staging.bookAuthors}")
-        val _ =
-            dsl.execute("INSERT INTO BOOK_GENRES (BOOK_ID, GENRE_ID) SELECT BOOK_ID, GENRE_ID FROM ${staging.bookGenres}")
+        dsl.execute("INSERT INTO BOOK_GENRES (BOOK_ID, GENRE_ID) SELECT BOOK_ID, GENRE_ID FROM ${staging.bookGenres}")
+        dsl.execute("INSERT INTO FEATURED_BOOKS SELECT * FROM temp.retained_featured_books")
+        val _ = dsl.execute("DROP TABLE temp.retained_featured_books")
     }
 
     context(_: TransactionContext)

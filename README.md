@@ -103,7 +103,9 @@ A modern web application for browsing, searching, and downloading books that usi
    - Login with Google using your admin email
    - Go to the Admin panel
    - Run the import process to index your book collection
-   - The import may take some time depending on your collection size
+   - A completed import starts a Lucene rebuild. Once the new index is ready, Kotbusta refreshes the LiveLib list on the home page.
+   - Books with unchanged IDs and titles keep their previous ratings while the refresh runs or if LiveLib is unavailable.
+   - Setting `KOTBUSTA_FEATURED_WORKER_INTERVAL_MS=0` in the service environment disables both scheduled and post-import LiveLib requests.
 
 7. **Verify installation**
    - Check that books appear in the catalog

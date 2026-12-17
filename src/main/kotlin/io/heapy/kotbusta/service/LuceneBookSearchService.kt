@@ -99,15 +99,11 @@ class LuceneBookSearchService(
         }
         rebuildRequested.set(true)
         scope.launch {
-            if (!rebuildMutex.tryLock()) {
-                return@launch
-            }
-            try {
-                if (!closed) {
-                    drainRebuildQueue()
+            // The first waiter consumes all requests made before it starts.
+            rebuildMutex.withLock {
+                if (!closed && rebuildRequested.getAndSet(false)) {
+                    rebuildIndexOnce()
                 }
-            } finally {
-                rebuildMutex.unlock()
             }
         }
     }
@@ -116,10 +112,12 @@ class LuceneBookSearchService(
         if (closed) {
             return
         }
-        rebuildRequested.set(true)
+        // Build once from the committed catalog. Later enrichment requests
+        // run separately so they cannot delay the post-import LiveLib refresh.
         rebuildMutex.withLock {
             if (!closed) {
-                drainRebuildQueue()
+                rebuildRequested.set(false)
+                rebuildIndexOnce()
             }
         }
     }
@@ -260,13 +258,6 @@ class LuceneBookSearchService(
     }
 
     override fun state(): SearchIndexState = state.get()
-
-    private suspend fun drainRebuildQueue() {
-        do {
-            rebuildRequested.set(false)
-            rebuildIndexOnce()
-        } while (rebuildRequested.getAndSet(false))
-    }
 
     private suspend fun rebuildIndexOnce() {
         state.set(SearchIndexState.BUILDING)

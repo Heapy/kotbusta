@@ -228,6 +228,11 @@ class ApplicationModule {
             booksDataPath = booksDataPath.value,
             inpxParser = inpxParser.value,
             bookSearchService = bookSearchService.value,
+            requestFeaturedRefresh = if (featuredWorkerIntervalMs.value > 0L) {
+                featuredBooksWorker.value::requestRefresh
+            } else {
+                null
+            },
         )
     }
 

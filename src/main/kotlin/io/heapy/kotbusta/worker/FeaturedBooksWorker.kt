@@ -10,13 +10,18 @@ import io.heapy.kotbusta.model.BookSummary
 import io.heapy.kotbusta.model.SearchQuery
 import io.heapy.kotbusta.service.BookSearchService
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import kotlin.time.Clock
 
@@ -45,6 +50,12 @@ class FeaturedBooksWorker(
     private val maxFeatured: Int = 40,
 ) {
     private var job: Job? = null
+    private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
+
+    /** Wake the regular worker, keeping one pending refresh if a scrape is in progress. */
+    fun requestRefresh() {
+        val _ = refreshRequests.trySend(Unit)
+    }
 
     fun start(
         scope: CoroutineScope,
@@ -55,9 +66,10 @@ class FeaturedBooksWorker(
                 try {
                     runOnce()
                 } catch (e: Exception) {
+                    ensureActive()
                     log.error("Error in featured books worker", e)
                 }
-                delay(intervalMillis)
+                val _ = withTimeoutOrNull(intervalMillis) { refreshRequests.receive() }
             }
         }
         log.info("Featured books worker started with interval ${intervalMillis}ms")
@@ -99,12 +111,14 @@ class FeaturedBooksWorker(
             val url = if (page == 1) BASE_URL else "$BASE_URL/listview/biglist/~$page"
             val pageCandidates = try {
                 val html = httpClient.get(url) {
+                    expectSuccess = true
                     header("User-Agent", USER_AGENT)
                 }.bodyAsText()
                 parsePage(html)
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 log.warn("Failed to fetch/parse $url", e)
-                emptyList()
+                return emptyList()
             }
 
             if (pageCandidates.isEmpty()) {
@@ -165,6 +179,7 @@ class FeaturedBooksWorker(
                     ),
                 ).books
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 log.warn("Search failed while matching \"${candidate.title}\"", e)
                 emptyList()
             }
