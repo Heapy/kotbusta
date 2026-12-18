@@ -4,4 +4,8 @@
 /project.yaml @Heapy/maintainers-kotbusta
 /libs.versions.toml @Heapy/maintainers-kotbusta
 **/module.yaml @Heapy/maintainers-kotbusta
-/build-logic/distribution/** @Heapy/maintainers-kotbusta
+/ktc-plugins @Heapy/maintainers-kotbusta
+/ktc-plugins.bat @Heapy/maintainers-kotbusta
+/ktc-plugins.yaml @Heapy/maintainers-kotbusta
+/ktc-plugins.lock.yaml @Heapy/maintainers-kotbusta
+/plugins/.gitignore @Heapy/maintainers-kotbusta

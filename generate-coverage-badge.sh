@@ -3,8 +3,8 @@
 set -eu
 
 PROJECT_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-REPORT_PATH="$PROJECT_ROOT/build/reports/jacoco/jacoco.xml"
-BADGE_PATH="$PROJECT_ROOT/.github/badges/jacoco.svg"
+REPORT_PATH="$PROJECT_ROOT/build/tasks/_kotbusta_koverReport@kover/coverage.xml"
+BADGE_PATH="$PROJECT_ROOT/.github/badges/coverage.svg"
 
 export LC_ALL=C
 
@@ -12,8 +12,8 @@ cd "$PROJECT_ROOT"
 
 case "$#" in
     0)
-        printf '%s\n' "Running tests and generating the JaCoCo report..."
-        ./kotlin task :kotbusta:jacoco-maven-plugin.report
+        printf '%s\n' "Running tests and generating the Kover report..."
+        ./kotlin 'do' koverReport -m kotbusta
         ;;
     1)
         if [ "$1" != "--from-report" ]; then
@@ -28,13 +28,11 @@ case "$#" in
 esac
 
 if [ ! -f "$REPORT_PATH" ]; then
-    printf 'JaCoCo report was not generated at %s\n' "$REPORT_PATH" >&2
+    printf 'Kover report was not generated at %s\n' "$REPORT_PATH" >&2
     exit 1
 fi
 
-# JaCoCo writes the report aggregate counters after all nested counters.
-# Reading the final instruction counter avoids double-counting packages,
-# classes, and methods as the previous badge generator did.
+# Kover writes report totals after the per-package and per-class counters.
 COUNTERS=$(
     awk '
         {
@@ -73,14 +71,14 @@ MISSED=${COUNTERS%% *}
 COVERED=${COUNTERS#* }
 
 if [ "$MISSED" = "$COUNTERS" ] || [ -z "$COVERED" ] || [ "${COVERED#* }" != "$COVERED" ]; then
-    printf 'Unexpected JaCoCo instruction counter: %s\n' "$COUNTERS" >&2
+    printf 'Unexpected Kover instruction counter: %s\n' "$COUNTERS" >&2
     exit 1
 fi
 
 TOTAL=$((MISSED + COVERED))
 
 if [ "$TOTAL" -eq 0 ]; then
-    printf '%s\n' "JaCoCo reported no instructions" >&2
+    printf '%s\n' "Kover reported no instructions" >&2
     exit 1
 fi
 

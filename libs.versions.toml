@@ -1,7 +1,6 @@
 [versions]
 jooq = "3.21.9"
 komok = "1.2.0"
-kotlin = "2.4.10"
 kotlinx-serialization = "1.11.0"
 kotlinx-coroutines = "1.11.0"
 logback = "1.6.5"
@@ -14,7 +13,6 @@ djl = "0.38.0"
 micrometer = "1.17.1"
 jsoup = "1.23.2"
 ktor = "3.6.0"
-commons-compress = "1.28.0"
 
 [libraries]
 jooq-core = { module = "org.jooq:jooq", version.ref = "jooq" }
@@ -55,5 +53,3 @@ ktor-client-cio = { module = "io.ktor:ktor-client-cio", version.ref = "ktor" }
 ktor-client-contentNegotiation = { module = "io.ktor:ktor-client-content-negotiation", version.ref = "ktor" }
 ktor-server-metrics-micrometer = { module = "io.ktor:ktor-server-metrics-micrometer", version.ref = "ktor" }
 ktor-server-testHost = { module = "io.ktor:ktor-server-test-host", version.ref = "ktor" }
-
-commons-compress = { module = "org.apache.commons:commons-compress", version.ref = "commons-compress" }

@@ -2,7 +2,7 @@
 
 A modern web application for browsing, searching, and downloading books that using Flibusta (MyHomeLib) digital library format. Built with Kotlin/Ktor backend and Preact frontend.
 
-![Coverage](.github/badges/jacoco.svg)
+![Coverage](.github/badges/coverage.svg)
 
 ## Features
 
@@ -114,10 +114,12 @@ A modern web application for browsing, searching, and downloading books that usi
 
 ### Development Setup
 
-1. **Clone the repository**
+1. **Clone the repository and restore the build plugins**
    ```bash
    git clone git@github.com:Heapy/kotbusta.git
    cd kotbusta
+   ./ktc-plugins sync
+   ./ktc-plugins verify
    ```
 
 2. **Set up environment**
@@ -208,20 +210,35 @@ A modern web application for browsing, searching, and downloading books that usi
 
 ### Build and Verification
 
+The project uses Kotlin Toolchain 0.15.0. After cloning or pulling changes to
+`ktc-plugins.lock.yaml`, run `./ktc-plugins sync` and `./ktc-plugins verify`.
+These commands restore and verify Heapy's [Application](https://github.com/Heapy/ktc-application)
+and [Kover](https://github.com/Heapy/ktc-kover) plugins. Install Pandoc to include EPUB conversion tests.
+
 ```bash
-# Build all modules
-./kotlin build
+# Unpack the test data once per checkout
+src/test/resources/unpack-flibusta-sample.sh
 
-# Run the complete test suite
-./kotlin test
+# Run the same JVM build and tests as CI
+./kotlin build --platform jvm
+./kotlin test --platform jvm
 
-# Run application tests, generate JaCoCo reports, and refresh the coverage badge
+# Run application tests with Kover and refresh the coverage badge
 ./generate-coverage-badge.sh
 
 # Create the installed application and reproducible TAR
 ./kotlin do installDist -m kotbusta
 ./kotlin do distTar -m kotbusta
 ```
+
+The distribution archive is `build/tasks/_kotbusta_distTar@application/kotbusta.tar`.
+The HTML coverage report is `build/tasks/_kotbusta_koverReport@kover/html/index.html`.
+Use `./generate-coverage-badge.sh --from-report` to reuse the existing XML report.
+
+GitHub Actions runs the JVM checks on GitHub-hosted Ubuntu runners using
+`Heapy/setup-ktc-plugins`, `Heapy/setup-ktc`, and `Heapy/ktc-check`.
+Pushes to `main` publish the tested distribution to GHCR for AMD64 and ARM64.
+The base image has a separate manual workflow.
 
 ### Generate jOOQ Sources
 
@@ -251,11 +268,14 @@ The application uses SQLite with the following main tables:
 
 ```
 kotbusta/
-├── kotlin                       # Kotlin Toolchain 0.12.2 wrapper
-├── project.yaml                 # Project modules and local plugins
+├── kotlin                       # Kotlin Toolchain wrapper
+├── ktc-plugins                  # Heapy plugin installer
+├── ktc-plugins.yaml             # Plugin versions
+├── ktc-plugins.lock.yaml        # Plugin commits and checksums
+├── project.yaml                 # Project modules and plugins
 ├── module.yaml                  # Application module
 ├── libs.versions.toml           # Shared dependency catalog
-├── build-logic/distribution/    # Reusable installDist/distTar plugin
+├── plugins/                     # Downloaded build plugins (ignored by Git)
 ├── dataops/                     # Database migrations and data-access module
 ├── tools/dataops-codegen/       # jOOQ code-generation application
 ├── src/main/kotlin/io/heapy/kotbusta/

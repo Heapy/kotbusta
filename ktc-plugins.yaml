@@ -1,0 +1,12 @@
+schemaVersion: 1
+plugins:
+  'application':
+    repository: 'Heapy/ktc-application'
+    ref:
+      tag: 'v0.2.2'
+    mode: downloaded
+  'kover':
+    repository: 'Heapy/ktc-kover'
+    ref:
+      tag: 'v0.2.2'
+    mode: downloaded

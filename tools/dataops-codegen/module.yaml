@@ -3,7 +3,7 @@ product: jvm/app
 layout: maven-like
 
 dependencies:
-  - ../../dataops
+  - //dataops
   - $libs.jooq.codegen
 
 settings:

@@ -3,7 +3,7 @@ product: jvm/app
 layout: maven-like
 
 dependencies:
-  - ./dataops
+  - //dataops
   - $libs.ktor.server.cio
   - $libs.ktor.server.contentNegotiation
   - $libs.ktor.serialization.kotlinx.json
@@ -58,26 +58,15 @@ settings:
         - --add-modules=jdk.incubator.vector
 
 plugins:
-  distribution:
+  application:
     enabled: true
     applicationName: kotbusta
-    applicationVersion: unspecified
-    archiveFileName: kotbusta.tar
-    optsEnvironmentVariable: KOTBUSTA_OPTS
+    distributionName: kotbusta
     defaultJvmArgs:
       - --add-modules=jdk.incubator.vector
       - -Dai.djl.offline=true
       - -DENGINE_CACHE_DIR=.djl/engine-cache
-
-mavenPlugins:
-  jacoco-maven-plugin.prepare-agent: enabled
-  jacoco-maven-plugin.report:
+  kover:
     enabled: true
-    configuration:
-      includes:
-        - io/heapy/kotbusta/**
-      excludes:
-        - "**/*Test*"
-        - io/heapy/kotbusta/test/**
-      formats: [HTML, XML]
-      outputDirectory: ./build/reports/jacoco
+    includes: ["io.heapy.kotbusta.*"]
+    excludes: ["*Test*", "io.heapy.kotbusta.test.*"]

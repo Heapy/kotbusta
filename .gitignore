@@ -21,3 +21,6 @@ build
 
 # Test Unpacked Data
 src/test/resources/flibusta-sample/
+
+# ktc-plugins managed entries
+/.ktc-plugins/
