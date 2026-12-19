@@ -11,6 +11,7 @@ import io.heapy.kotbusta.model.BookSummary
 import io.heapy.kotbusta.model.SearchIndexBook
 import io.heapy.kotbusta.model.SearchQuery
 import io.heapy.kotbusta.model.SearchResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,25 +52,29 @@ import java.io.IOException
 import java.nio.file.Path
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 import kotlin.io.path.name
 import kotlin.io.path.notExists
 import kotlin.time.Clock
+import kotlin.time.Instant
 
 class LuceneBookSearchService(
     private val transactionProvider: TransactionProvider,
-    private val indexPath: Path,
+    indexPath: Path,
     private val embeddingService: EmbeddingService? = null,
     private val meterRegistry: MeterRegistry? = null,
     protectedPaths: List<Path> = emptyList(),
 ) : BookSearchService {
-    private val store = LuceneIndexStore(indexPath, protectedPaths)
+    private val indexPath = indexPath.also {
+        require(it.toString().isNotBlank()) { "KOTBUSTA_LUCENE_INDEX_PATH must not be blank" }
+    }.toAbsolutePath().normalize()
+    private val store = LuceneIndexStore(this.indexPath, protectedPaths)
     private val analyzer: Analyzer = StandardAnalyzer()
     private val rebuildMutex = Mutex()
     private val rebuildRequested = AtomicBoolean(false)
-    private val state = AtomicReference(SearchIndexState.BUILDING)
+    @Volatile
+    private var indexStatus = SearchIndexStatus(SearchIndexState.BUILDING, available = false)
     private val activeIndexLock = java.util.concurrent.locks.ReentrantReadWriteLock()
 
     @Volatile
@@ -79,12 +84,17 @@ class LuceneBookSearchService(
     private var closed = false
 
     override fun initialize(scope: CoroutineScope) {
-        val existingIndex = if (activeIndex == null) loadIndexIfCurrent(store.currentPath()) else null
-        if (existingIndex != null) {
-            installActiveIndex(existingIndex)
-            log.info("Loaded Lucene search index from $indexPath")
+        try {
+            if (activeIndex == null) {
+                loadIndexIfCurrent(store.currentPath())?.let {
+                    installActiveIndex(it)
+                    log.info("Loaded Lucene search index from $indexPath")
+                }
+            }
+        } catch (e: Exception) {
+            recordFailure(e)
+            return
         }
-        state.set(if (activeIndex == null) SearchIndexState.BUILDING else SearchIndexState.READY)
         scheduleRebuild(scope)
     }
 
@@ -97,7 +107,7 @@ class LuceneBookSearchService(
             // The first waiter consumes all requests made before it starts.
             rebuildMutex.withLock {
                 if (!closed && rebuildRequested.getAndSet(false)) {
-                    rebuildIndexOnce()
+                    rebuildIndexOnce(propagateFailure = false)
                 }
             }
         }
@@ -112,7 +122,7 @@ class LuceneBookSearchService(
         rebuildMutex.withLock {
             if (!closed) {
                 rebuildRequested.set(false)
-                rebuildIndexOnce()
+                rebuildIndexOnce(propagateFailure = true)
             }
         }
     }
@@ -246,24 +256,33 @@ class LuceneBookSearchService(
                 activeIndexLock.write {
                     activeIndex?.close()
                     activeIndex = null
+                    indexStatus = indexStatus.copy(available = false)
                 }
                 analyzer.close()
             }
         }
     }
 
-    override fun state(): SearchIndexState = state.get()
+    override fun status(): SearchIndexStatus = indexStatus
 
-    private suspend fun rebuildIndexOnce() {
-        state.set(SearchIndexState.BUILDING)
+    private fun recordFailure(error: Exception) {
+        // Health is public. Keep paths and database diagnostics in the server log.
+        indexStatus = indexStatus.copy(state = SearchIndexState.FAILED, lastError = error.javaClass.simpleName)
+        log.error("Failed to prepare or rebuild Lucene search index", error)
+    }
 
+    private suspend fun rebuildIndexOnce(propagateFailure: Boolean) {
+        indexStatus = indexStatus.copy(state = SearchIndexState.BUILDING, lastError = null)
         try {
             withContext(Dispatchers.IO) { buildAndPublishIndex() }
-            state.set(SearchIndexState.READY)
-        } catch (e: Exception) {
-            state.set(SearchIndexState.FAILED)
-            log.error("Failed to rebuild Lucene search index", e)
+        } catch (e: CancellationException) {
+            if (indexStatus.state == SearchIndexState.BUILDING) {
+                indexStatus = indexStatus.copy(state = SearchIndexState.FAILED, lastError = "Cancelled")
+            }
             throw e
+        } catch (e: Exception) {
+            recordFailure(e)
+            if (propagateFailure) throw e
         }
     }
 
@@ -599,6 +618,7 @@ class LuceneBookSearchService(
             return ActiveIndex(
                 path = path,
                 files = commit.fileNames,
+                builtAt = commit.userData[COMMIT_BUILT_AT_KEY]?.let(Instant::parseOrNull),
                 directory = directory,
                 reader = reader,
                 searcher = IndexSearcher(reader),
@@ -614,6 +634,7 @@ class LuceneBookSearchService(
         val previous = activeIndexLock.write {
             val old = activeIndex
             activeIndex = index
+            indexStatus = SearchIndexStatus(SearchIndexState.READY, available = true, lastSuccessfulBuild = index.builtAt)
             old
         }
         if (previous != null) {
@@ -667,6 +688,7 @@ class LuceneBookSearchService(
     private data class ActiveIndex(
         val path: Path,
         val files: Collection<String>,
+        val builtAt: Instant?,
         val directory: Directory,
         val reader: DirectoryReader,
         val searcher: IndexSearcher,

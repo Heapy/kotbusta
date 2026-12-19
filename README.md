@@ -164,7 +164,7 @@ A modern web application for browsing, searching, and downloading books that usi
 - `GET /oauth/google` - Redirect to Google OAuth login page
 - `GET /callback` - Google OAuth callback
 - `GET /logout` - Logout clearing session data
-- `GET /health` - Service health and search-index state
+- `GET /health` - `searchAvailable` reports whether queries can use an index. `search` reports the latest rebuild state (`BUILDING`, `READY`, `FAILED`). A failed rebuild can leave the previous index available. Check `searchLastSuccessfulBuild` and `searchLastError` for context.
 - `GET /metrics` - Prometheus metrics, optionally protected by `KOTBUSTA_METRICS_TOKEN`.
   `kotbusta_kindle_send_total` carries a `queue` label (`catalog` for library books,
   `upload` for user files), so queries that expect one series per `outcome` must

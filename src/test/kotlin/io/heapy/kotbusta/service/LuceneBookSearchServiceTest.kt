@@ -16,10 +16,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -30,6 +33,48 @@ import java.nio.file.Path
 
 @ExtendWith(DatabaseExtension::class)
 class LuceneBookSearchServiceTest {
+    @Test
+    fun `single relative index directory supports rebuild and search`(app: ApplicationModule) = runBlocking {
+        val relative = Files.createTempDirectory(Path.of("."), "kotbusta-index-test-").fileName
+        val service = LuceneBookSearchService(app.transactionProvider.value, relative)
+        try {
+            service.rebuildNow()
+            assertTrue(service.status().available)
+            assertEquals(SearchIndexState.READY, service.state())
+            assertEquals(10L, service.search(SearchQuery("")).total)
+        } finally {
+            service.close()
+            val _ = relative.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `failed directory preparation is reported and a later scheduled rebuild recovers`(
+        app: ApplicationModule,
+        @TempDir dir: Path,
+    ) = runBlocking {
+        val blockingFile = Files.writeString(dir.resolve("blocked"), "preserve")
+        val service = LuceneBookSearchService(app.transactionProvider.value, blockingFile.resolve("lucene"))
+        try {
+            coroutineScope { service.initialize(this) }
+            val failure = service.status()
+            assertEquals(SearchIndexState.FAILED, failure.state)
+            assertFalse(failure.available)
+            assertNotNull(failure.lastError)
+            assertNull(failure.lastSuccessfulBuild)
+            assertEquals("preserve", Files.readString(blockingFile))
+            Files.delete(blockingFile)
+            coroutineScope { service.scheduleRebuild(this) }
+            val recovered = service.status()
+            assertEquals(SearchIndexState.READY, recovered.state)
+            assertTrue(recovered.available)
+            assertNull(recovered.lastError)
+            assertNotNull(recovered.lastSuccessfulBuild)
+        } finally {
+            service.close()
+        }
+    }
+
     @Test
     fun `post-import rebuild returns before queued enrichment rebuilds finish`(
         applicationModule: ApplicationModule,
@@ -57,12 +102,16 @@ class LuceneBookSearchServiceTest {
             withTimeout(5_000) {
                 val imported = async { index.rebuildNow() }
                 started.receive()
+                assertEquals(SearchIndexState.BUILDING, index.state())
+                assertFalse(index.status().available)
                 repeat(3) { index.scheduleRebuild(this) }
                 proceed.send(Unit)
 
                 // One follow-up rebuild, independent of the import's completion.
                 started.receive()
                 imported.await()
+                assertEquals(SearchIndexState.BUILDING, index.state())
+                assertTrue(index.status().available)
                 proceed.send(Unit)
             }
             assertEquals(SearchIndexState.READY, index.state())
@@ -195,9 +244,15 @@ class LuceneBookSearchServiceTest {
             service.rebuildNow()
             val pointer = dir.resolve("kotbusta.current")
             val committed = Files.readString(pointer)
+            val builtAt = service.status().lastSuccessfulBuild
+            assertNotNull(builtAt)
             fail = true
             assertThrows(IllegalStateException::class.java) { runBlocking { service.rebuildNow() } }
             fail = false
+            assertEquals(SearchIndexState.FAILED, service.state())
+            assertTrue(service.status().available)
+            assertEquals(builtAt, service.status().lastSuccessfulBuild)
+            assertEquals("IllegalStateException", service.status().lastError)
             assertEquals(committed, Files.readString(pointer))
             assertEquals(10L, service.search(SearchQuery("")).total)
             assertEquals(setOf(committed, "kotbusta.current"), Files.list(dir).use { paths ->
@@ -211,6 +266,7 @@ class LuceneBookSearchServiceTest {
         try {
             // Disable the scheduled rebuild so only a successful disk load can serve the query.
             restarted.initialize(CoroutineScope(Job().apply { cancel() }))
+            assertNotNull(restarted.status().lastSuccessfulBuild)
             assertEquals(10L, restarted.search(SearchQuery("")).total)
             assertTrue(Files.isDirectory(orphan))
         } finally {

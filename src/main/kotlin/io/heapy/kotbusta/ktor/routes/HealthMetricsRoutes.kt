@@ -9,16 +9,30 @@ import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import kotlinx.serialization.Serializable
+import kotlin.time.Instant
+
+@Serializable
+private data class HealthStatus(
+    val status: String,
+    val search: String,
+    val searchAvailable: Boolean,
+    val searchLastSuccessfulBuild: Instant?,
+    val searchLastError: String?,
+)
 
 context(applicationModule: ApplicationModule)
 fun Route.healthMetricsRoutes() {
     get("/health") {
-        val searchState = applicationModule.bookSearchService.value.state()
+        val search = applicationModule.bookSearchService.value.status()
         call.respond(
             ApiResponse.Success(
-                data = mapOf(
-                    "status" to "ok",
-                    "search" to searchState.name,
+                data = HealthStatus(
+                    status = "ok",
+                    search = search.state.name,
+                    searchAvailable = search.available,
+                    searchLastSuccessfulBuild = search.lastSuccessfulBuild,
+                    searchLastError = search.lastError,
                 ),
             ),
         )

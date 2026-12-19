@@ -9,11 +9,18 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
 
 class HealthMetricsRoutesTest {
     @Test
@@ -48,9 +55,34 @@ class HealthMetricsRoutesTest {
         for ([variable, value] in listOf(sign to "not-hex!", sign to "abc", encrypt to "abcdef")) {
             val invalid = ApplicationModule()
             invalid.envOverrides.setValue(keys + (variable to value))
-            val error = assertThrows(IllegalArgumentException::class.java) { invalid.sessionConfig.value }
+            val error = assertThrows(IllegalArgumentException::class.java) { val _ = invalid.sessionConfig.value }
             assertTrue(error.message.orEmpty().contains(variable))
             assertFalse(error.message.orEmpty().contains(value))
+        }
+    }
+
+    @Test
+    fun `health distinguishes unavailable search without exposing private paths`(@TempDir dir: Path) = testApplication {
+        val indexPath = Files.createDirectory(dir.resolve("private-index"))
+        Files.writeString(indexPath.resolve("kotbusta.current"), "not a generation")
+        val app = DatabaseExtension.createApplicationModule(
+            mapOf(
+                "KOTBUSTA_LUCENE_INDEX_PATH" to indexPath.toString(),
+                "KOTBUSTA_FEATURED_WORKER_INTERVAL_MS" to "0",
+            ),
+        )
+        try {
+            application { module(app) }
+            val response = client.get("/health")
+            val body = response.bodyAsText()
+            assertEquals(HttpStatusCode.OK, response.status)
+            val data = Json.parseToJsonElement(body).jsonObject.getValue("data").jsonObject
+            assertEquals("FAILED", data.getValue("search").jsonPrimitive.content)
+            assertFalse(data.getValue("searchAvailable").jsonPrimitive.boolean)
+            assertEquals("IllegalStateException", data.getValue("searchLastError").jsonPrimitive.content)
+            assertFalse(body.contains("private-index"))
+        } finally {
+            app.close()
         }
     }
 
