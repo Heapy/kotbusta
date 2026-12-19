@@ -48,11 +48,8 @@ import org.apache.lucene.store.Directory
 import org.apache.lucene.store.FSDirectory
 import java.io.Closeable
 import java.io.IOException
-import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.read
@@ -66,7 +63,9 @@ class LuceneBookSearchService(
     private val indexPath: Path,
     private val embeddingService: EmbeddingService? = null,
     private val meterRegistry: MeterRegistry? = null,
+    protectedPaths: List<Path> = emptyList(),
 ) : BookSearchService {
+    private val store = LuceneIndexStore(indexPath, protectedPaths)
     private val analyzer: Analyzer = StandardAnalyzer()
     private val rebuildMutex = Mutex()
     private val rebuildRequested = AtomicBoolean(false)
@@ -80,16 +79,12 @@ class LuceneBookSearchService(
     private var closed = false
 
     override fun initialize(scope: CoroutineScope) {
-        val existingIndex = loadIndexIfCurrent(indexPath)
+        val existingIndex = if (activeIndex == null) loadIndexIfCurrent(store.currentPath()) else null
         if (existingIndex != null) {
             installActiveIndex(existingIndex)
-            state.set(SearchIndexState.READY)
             log.info("Loaded Lucene search index from $indexPath")
-            scheduleRebuild(scope)
-            return
         }
-
-        state.set(SearchIndexState.BUILDING)
+        state.set(if (activeIndex == null) SearchIndexState.BUILDING else SearchIndexState.READY)
         scheduleRebuild(scope)
     }
 
@@ -262,118 +257,69 @@ class LuceneBookSearchService(
     private suspend fun rebuildIndexOnce() {
         state.set(SearchIndexState.BUILDING)
 
-        val tempIndexPath = createTempIndexPath()
-
         try {
-            val indexedBooks = buildIndex(tempIndexPath)
-            val backupPath = swapIndexFiles(tempIndexPath)
-
-            val newIndex = loadIndexIfCurrent(indexPath)
-                ?: throw IllegalStateException("Lucene index build completed without a readable commit")
-
-            installActiveIndex(newIndex)
-
-            // Delete the previous index only after installActiveIndex has closed the
-            // old reader, releasing its file handles. On filesystems with
-            // delete-on-last-close semantics (NFS silly-rename, some CIFS/FUSE-backed
-            // volumes) unlinking files that are still mmap'd by the live reader leaves
-            // hidden placeholder entries behind, which makes the recursive delete fail
-            // with DirectoryNotEmptyException. A stale backup is harmless: it is
-            // cleared at the start of the next swap.
-            backupPath?.let { path ->
-                try {
-                    path.deleteRecursivelyIfExists()
-                } catch (e: Exception) {
-                    log.warn("Failed to delete previous Lucene index backup at $path", e)
-                }
-            }
-
+            withContext(Dispatchers.IO) { buildAndPublishIndex() }
             state.set(SearchIndexState.READY)
-            log.info("Lucene search index rebuilt with $indexedBooks books")
         } catch (e: Exception) {
-            tempIndexPath.deleteRecursivelyIfExists()
             state.set(SearchIndexState.FAILED)
             log.error("Failed to rebuild Lucene search index", e)
             throw e
         }
     }
 
-    /**
-     * Builds the index by streaming the catalog in keyset-paginated pages so the
-     * whole book set is never held in memory at once. Returns the number of books
-     * indexed.
-     */
-    private suspend fun buildIndex(
-        path: Path,
-    ): Int = withContext(Dispatchers.IO) {
-        Files.createDirectories(path.parent)
-        path.deleteRecursivelyIfExists()
-        Files.createDirectories(path)
-
-        var total = 0
-
-        FSDirectory.open(path).use { directory ->
-            val config = IndexWriterConfig(analyzer).apply {
-                openMode = IndexWriterConfig.OpenMode.CREATE
-            }
-
-            IndexWriter(directory, config).use { writer ->
-                var afterId = 0
-                while (true) {
-                    val page = transactionProvider.transaction(READ_ONLY) {
-                        getSearchIndexBooksPage(afterId, INDEX_PAGE_SIZE)
-                    }
-                    if (page.isEmpty()) {
-                        break
-                    }
-                    page.forEach { book ->
-                        writer.addDocument(book.toDocument())
-                    }
-                    afterId = page.last().bookId
-                    total += page.size
-                }
-                writer.setLiveCommitData(
-                    listOf(
-                        java.util.AbstractMap.SimpleEntry(COMMIT_SCHEMA_VERSION_KEY, SCHEMA_VERSION),
-                        java.util.AbstractMap.SimpleEntry(COMMIT_BUILT_AT_KEY, Clock.System.now().toString()),
-                    ),
-                )
-                writer.commit()
-            }
-        }
-
-        total
-    }
-
-    /**
-     * Moves the freshly built index at [tempIndexPath] into place, preserving the
-     * previous index directory as a sibling `-backup`. Returns the backup path when a
-     * previous index was displaced (so the caller can delete it once its reader is
-     * closed), or null when there was no previous index. The old index files are
-     * intentionally NOT deleted here: the live reader still has them open at this
-     * point, so deleting them is unsafe on filesystems without unlink-on-open support.
-     */
-    private fun swapIndexFiles(tempIndexPath: Path): Path? {
-        val backupPath = indexPath.resolveSibling("${indexPath.name}-backup")
-        // Clear any leftover backup from a previous crash before we move onto it; no
-        // reader is open on it at this point, so the delete is safe here.
-        backupPath.deleteRecursivelyIfExists()
-
-        val hadPrevious = Files.exists(indexPath)
-        if (hadPrevious) {
-            Files.move(indexPath, backupPath, StandardCopyOption.REPLACE_EXISTING)
-        }
-
+    private suspend fun buildAndPublishIndex() {
+        val path = store.createGeneration()
+        var opened: ActiveIndex? = null
         try {
-            Files.move(tempIndexPath, indexPath, StandardCopyOption.REPLACE_EXISTING)
-        } catch (e: Exception) {
-            if (hadPrevious && Files.exists(backupPath) && Files.notExists(indexPath)) {
-                Files.move(backupPath, indexPath, StandardCopyOption.REPLACE_EXISTING)
+            FSDirectory.open(path).use { buildIndex(it, path.name) }
+            opened = loadIndexIfCurrent(path)
+                ?: error("Lucene index build completed without a readable commit")
+            store.publish(path)
+        } catch (e: Throwable) {
+            try {
+                opened?.close()
+                store.retire(path, opened?.files.orEmpty())
+            } catch (cleanup: Exception) {
+                e.addSuppressed(cleanup)
             }
             throw e
         }
+        installActiveIndex(opened)
+        log.info("Lucene search index rebuilt with ${opened.reader.numDocs()} books")
+    }
 
-        return if (hadPrevious) backupPath else null
+    /**
+     * Builds the index by streaming the catalog in keyset-paginated pages so the
+     * whole book set is never held in memory at once.
+     */
+    private suspend fun buildIndex(directory: Directory, generation: String) {
+        val config = IndexWriterConfig(analyzer).apply {
+            openMode = IndexWriterConfig.OpenMode.CREATE
+            commitOnClose = false
+        }
+        IndexWriter(directory, config).use { writer ->
+            var afterId = 0
+            while (true) {
+                val page = transactionProvider.transaction(READ_ONLY) {
+                    getSearchIndexBooksPage(afterId, INDEX_PAGE_SIZE)
+                }
+                if (page.isEmpty()) {
+                    break
+                }
+                page.forEach { book ->
+                    writer.addDocument(book.toDocument())
+                }
+                afterId = page.last().bookId
+            }
+            writer.setLiveCommitData(
+                listOf(
+                    java.util.AbstractMap.SimpleEntry(COMMIT_GENERATION_KEY, generation),
+                    java.util.AbstractMap.SimpleEntry(COMMIT_SCHEMA_VERSION_KEY, SCHEMA_VERSION),
+                    java.util.AbstractMap.SimpleEntry(COMMIT_BUILT_AT_KEY, Clock.System.now().toString()),
+                ),
+            )
+            writer.commit()
+        }
     }
 
     private fun buildLuceneQuery(query: SearchQuery): Query {
@@ -641,14 +587,18 @@ class LuceneBookSearchService(
             }
 
             val reader = DirectoryReader.open(directory)
-            val schemaVersion = reader.indexCommit.userData[COMMIT_SCHEMA_VERSION_KEY]
-            if (schemaVersion != SCHEMA_VERSION) {
+            val commit = reader.indexCommit
+            if (commit.userData[COMMIT_SCHEMA_VERSION_KEY] != SCHEMA_VERSION ||
+                (path != indexPath && commit.userData[COMMIT_GENERATION_KEY] != path.name)
+            ) {
                 reader.close()
                 directory.close()
                 return null
             }
 
             return ActiveIndex(
+                path = path,
+                files = commit.fileNames,
                 directory = directory,
                 reader = reader,
                 searcher = IndexSearcher(reader),
@@ -669,15 +619,11 @@ class LuceneBookSearchService(
         if (previous != null) {
             try {
                 previous.close()
+                store.retire(previous.path, previous.files)
             } catch (e: Exception) {
-                log.warn("Failed to close previous Lucene index", e)
+                log.warn("Failed to retire previous Lucene index at ${previous.path}", e)
             }
         }
-    }
-
-    private fun createTempIndexPath(): Path {
-        Files.createDirectories(indexPath.parent)
-        return indexPath.resolveSibling("${indexPath.name}-build-${UUID.randomUUID()}")
     }
 
     private fun SearchIndexBook.toDocument(): Document {
@@ -719,6 +665,8 @@ class LuceneBookSearchService(
     )
 
     private data class ActiveIndex(
+        val path: Path,
+        val files: Collection<String>,
         val directory: Directory,
         val reader: DirectoryReader,
         val searcher: IndexSearcher,
@@ -731,6 +679,7 @@ class LuceneBookSearchService(
 
     private companion object : Logger() {
         private const val SCHEMA_VERSION = "2"
+        private const val COMMIT_GENERATION_KEY = "kotbusta_generation"
         private const val COMMIT_SCHEMA_VERSION_KEY = "schema_version"
         private const val COMMIT_BUILT_AT_KEY = "built_at"
 
@@ -770,17 +719,5 @@ class LuceneBookSearchService(
         private const val ANNOTATION_FUZZY_BOOST = 0.5f
         private const val AUTHOR_EXACT_BOOST = 3f
         private const val AUTHOR_PREFIX_BOOST = 1.5f
-    }
-}
-
-private fun Path.deleteRecursivelyIfExists() {
-    if (Files.notExists(this)) {
-        return
-    }
-
-    Files.walk(this).use { stream ->
-        stream
-            .sorted(Comparator.reverseOrder())
-            .forEach(Files::deleteIfExists)
     }
 }

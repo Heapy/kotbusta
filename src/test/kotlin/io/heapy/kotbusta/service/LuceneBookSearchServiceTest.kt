@@ -4,6 +4,7 @@ import io.heapy.kotbusta.ApplicationModule
 import io.heapy.kotbusta.database.TransactionContext
 import io.heapy.kotbusta.database.TransactionProvider
 import io.heapy.kotbusta.database.TransactionType
+import io.heapy.kotbusta.database.TransactionType.READ_ONLY
 import io.heapy.kotbusta.database.TransactionType.READ_WRITE
 import io.heapy.kotbusta.database.useTx
 import io.heapy.kotbusta.jooq.tables.references.BOOK_ENRICHMENT
@@ -11,15 +12,21 @@ import io.heapy.kotbusta.jooq.tables.references.BOOKS
 import io.heapy.kotbusta.model.SearchQuery
 import io.heapy.kotbusta.test.DatabaseExtension
 import io.heapy.kotbusta.test.FakeEmbeddingService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.extension.ExtendWith
+import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
+import java.nio.file.Path
 
 @ExtendWith(DatabaseExtension::class)
 class LuceneBookSearchServiceTest {
@@ -96,31 +103,135 @@ class LuceneBookSearchServiceTest {
     }
 
     @Test
-    fun `rebuild deletes the previous index backup and keeps serving`(
+    fun `rebuild retires its previous generation and preserves unrelated files and backups`(
         applicationModule: ApplicationModule,
+        @TempDir dir: Path,
     ) = runBlocking {
         addBulkSearchFixtures(applicationModule, bookCount = 5)
 
-        val indexPath = Files.createTempDirectory("test-kotbusta-lucene-swap-")
+        val indexPath = Files.createDirectory(dir.resolve("lucene"))
+        val pointer = indexPath.resolve("kotbusta.current")
+        val unrelated = Files.writeString(indexPath.resolve("saved.txt"), "preserve")
+        val backup = Files.createDirectory(dir.resolve("lucene-backup"))
+        val saved = Files.writeString(backup.resolve("saved.txt"), "backup")
         val service = LuceneBookSearchService(
             transactionProvider = applicationModule.transactionProvider.value,
             indexPath = indexPath,
         )
-        val backupPath = indexPath.resolveSibling("${indexPath.fileName}-backup")
-
         try {
             service.rebuildNow()
             assertTrue(service.search(SearchQuery(query = "bulk", limit = 10)).total > 0)
-
-            // The second rebuild displaces the first index while its reader is still
-            // open. The backup must be removed once the new reader is installed and
-            // must not linger, and the service must keep returning results.
+            val first = indexPath.resolve(Files.readString(pointer))
+            assertTrue(Files.isDirectory(first))
             service.rebuildNow()
-
-            assertEquals(false, Files.exists(backupPath))
+            assertFalse(Files.exists(first))
+            val second = indexPath.resolve(Files.readString(pointer))
+            val unowned = Files.writeString(second.resolve("user.txt"), "mine")
+            service.rebuildNow()
+            assertEquals("mine", Files.readString(unowned))
+            assertEquals("backup", Files.readString(saved))
+            assertEquals("preserve", Files.readString(unrelated))
             assertEquals(5L, service.search(SearchQuery(query = "bulk", limit = 10)).total)
         } finally {
             service.close()
+        }
+    }
+
+    @Test
+    fun `index cannot overlap SQLite books or uploads even through an alias`(@TempDir dir: Path) {
+        val shared = Files.createDirectory(dir.resolve("shared"))
+        val alias = Files.createSymbolicLink(dir.resolve("alias"), shared)
+        val database = shared.resolve("kotbusta.db")
+        val app = DatabaseExtension.createApplicationModule(
+            mapOf(
+                "KOTBUSTA_DB_PATH" to database.toString(),
+                "KOTBUSTA_LUCENE_INDEX_PATH" to alias.toString(),
+                "KOTBUSTA_KINDLE_UPLOAD_PATH" to dir.resolve("uploads").toString(),
+            ),
+        )
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { app.bookSearchService.value.rebuildNow() }
+            }
+            assertTrue(Files.isRegularFile(database))
+            val total = runBlocking {
+                app.transactionProvider.value.transaction(READ_ONLY) { useTx { it.fetchCount(BOOKS) } }
+            }
+            assertEquals(10, total)
+            for (root in listOf(dir, app.booksDataPath.value, app.kindleUploadPath.value.resolve("index"))) {
+                val index = LuceneBookSearchService(
+                    app.transactionProvider.value,
+                    root,
+                    protectedPaths = listOf(app.booksDataPath.value, app.kindleUploadPath.value),
+                )
+                try {
+                    assertThrows(IllegalArgumentException::class.java) { runBlocking { index.rebuildNow() } }
+                } finally {
+                    index.close()
+                }
+            }
+        } finally {
+            app.close()
+        }
+    }
+
+    @Test
+    fun `a failed rebuild keeps serving and restart loads only the last committed generation`(
+        app: ApplicationModule,
+        @TempDir dir: Path,
+    ) = runBlocking {
+        var fail = false
+        val source = object : TransactionProvider {
+            override suspend fun <T> transaction(
+                type: TransactionType,
+                block: suspend context(TransactionContext) () -> T,
+            ): T {
+                check(!fail) { "Interrupted catalog read" }
+                return app.transactionProvider.value.transaction(type, block)
+            }
+        }
+        val service = LuceneBookSearchService(source, dir)
+        try {
+            service.rebuildNow()
+            val pointer = dir.resolve("kotbusta.current")
+            val committed = Files.readString(pointer)
+            fail = true
+            assertThrows(IllegalStateException::class.java) { runBlocking { service.rebuildNow() } }
+            fail = false
+            assertEquals(committed, Files.readString(pointer))
+            assertEquals(10L, service.search(SearchQuery("")).total)
+            assertEquals(setOf(committed, "kotbusta.current"), Files.list(dir).use { paths ->
+                paths.map { it.fileName.toString() }.toList().toSet()
+            })
+        } finally {
+            service.close()
+        }
+        val orphan = Files.createDirectory(dir.resolve("index-11111111-1111-1111-1111-111111111111"))
+        val restarted = LuceneBookSearchService(source, dir)
+        try {
+            // Disable the scheduled rebuild so only a successful disk load can serve the query.
+            restarted.initialize(CoroutineScope(Job().apply { cancel() }))
+            assertEquals(10L, restarted.search(SearchQuery("")).total)
+            assertTrue(Files.isDirectory(orphan))
+        } finally {
+            restarted.close()
+        }
+    }
+
+    @Test
+    fun `a foreign pointer cannot redirect cleanup or be overwritten`(
+        app: ApplicationModule,
+        @TempDir dir: Path,
+    ) {
+        val saved = Files.writeString(dir.resolve("original"), "preserve")
+        val pointer = Files.createSymbolicLink(dir.resolve("kotbusta.current"), saved)
+        val index = LuceneBookSearchService(app.transactionProvider.value, dir)
+        try {
+            assertThrows(IllegalStateException::class.java) { runBlocking { index.rebuildNow() } }
+            assertTrue(Files.isSymbolicLink(pointer))
+            assertEquals("preserve", Files.readString(saved))
+        } finally {
+            index.close()
         }
     }
 

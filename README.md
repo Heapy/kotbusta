@@ -67,7 +67,7 @@ A modern web application for browsing, searching, and downloading books that usi
    - `KOTBUSTA_SESSION_ENCRYPT_KEY` - Session encryption key (same caveat as the sign key — set it explicitly for production)
    - `KOTBUSTA_ADMIN_EMAIL` - Your admin email address
    - `KOTBUSTA_DB_PATH` - Path to SQLite database file (required; e.g. `/data/db/kotbusta.db`)
-   - `KOTBUSTA_LUCENE_INDEX_PATH` - Path to the Lucene search index (required; must be writable. In the prod compose it is set to `/data/db/lucene`)
+   - `KOTBUSTA_LUCENE_INDEX_PATH` - Dedicated writable directory for Lucene (Compose default `/data/db/lucene`). Keep SQLite, book archives and uploads outside it. Each rebuild needs space for both the current and new index. Files from the old flat index layout are preserved.
    - `KOTBUSTA_BOOKS_DATA_PATH_LOCAL` - Local path to your Flibusta book archives
 
    Optional, for uploading your own files to Kindle:

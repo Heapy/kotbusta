@@ -242,6 +242,7 @@ class ApplicationModule {
         LuceneBookSearchService(
             transactionProvider = transactionProvider.value,
             indexPath = luceneIndexPath.value,
+            protectedPaths = listOf(dbPath.value, booksDataPath.value, kindleUploadPath.value),
             embeddingService = embeddingService.value,
             meterRegistry = prometheusRegistry.value,
         )
