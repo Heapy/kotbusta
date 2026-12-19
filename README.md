@@ -250,6 +250,11 @@ Set `KOTBUSTA_DB_PATH` in `.env`, then run the dedicated code-generation module 
 
 ### Database Schema
 
+Kotbusta checks the SQLite layout on startup and before replacing the catalog.
+Older databases can report migrations 1–3 while still cascading book deletions to
+user data. If startup reports an incompatible schema, back up the database and
+migrate it separately before importing. Keep the migration history intact.
+
 The application uses SQLite with the following main tables:
 - `books` - Book metadata and file paths
 - `authors` - Author information

@@ -7,6 +7,7 @@ import io.heapy.kotbusta.database.TransactionType.READ_WRITE
 import io.heapy.kotbusta.database.useTx
 import io.heapy.kotbusta.model.ImportStats
 import io.heapy.kotbusta.service.TimeService
+import migrations.verifyCatalogSchema
 import org.jooq.DSLContext
 import java.nio.file.Path
 import java.time.LocalDate
@@ -496,6 +497,7 @@ class InpxParser(
 
     context(_: TransactionContext)
     private fun swapLiveCatalog(staging: StagingTables): Unit = useTx { dsl ->
+        dsl.connection(::verifyCatalogSchema)
         // DELETE FROM BOOKS cascades to FEATURED_BOOKS, even for IDs we reinsert.
         // Keep surviving matches visible until LiveLib supplies a new snapshot.
         dsl.execute(

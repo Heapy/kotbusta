@@ -23,55 +23,28 @@ class Migrator(
                 val appliedVersions = getAppliedMigrations(connection)
                 log.info("Applied migrations: $appliedVersions")
 
-                // Load migration files
-                log.info("Found ${migrations.size} migrations")
-
-                // Filter pending migrations
-                val pendingMigrations = migrations
+                val known = migrations
+                val unknown = appliedVersions - known.map { it.version }.toSet()
+                check(unknown.isEmpty()) { "Unsupported database migration versions: $unknown" }
+                val applied = known
                     .filter { it.version !in appliedVersions }
                     .sortedBy { it.version }
+                    .map { migration ->
+                        log.info("Applying migration v${migration.version}")
+                        applyMigration(connection, migration)
+                        recordMigration(connection, migration)
+                        migration.version
+                    }
 
-                if (pendingMigrations.isEmpty()) {
-                    log.info("No pending migrations")
-                    connection.commit()
-                    MigrationResult(
-                        appliedCount = 0,
-                        migrations = emptyList(),
-                    )
-                } else {
-                    migrate(
-                        connection = connection,
-                        pendingMigrations = pendingMigrations,
-                    )
-                }
+                verifyCatalogSchema(connection)
+                connection.commit()
+                MigrationResult(appliedCount = applied.size, migrations = applied)
             } catch (e: Exception) {
                 connection.rollback()
                 log.error("Migration failed, rolling back", e)
                 throw RuntimeException("Migration failed: ${e.message}", e)
             }
         }
-    }
-
-    private fun migrate(
-        connection: Connection,
-        pendingMigrations: List<Migration>,
-    ): MigrationResult {
-        log.info("Applying ${pendingMigrations.size} pending migrations")
-
-        val appliedMigrations = pendingMigrations.map { migration ->
-            log.info("Applying migration v${migration.version}")
-            applyMigration(connection, migration)
-            recordMigration(connection, migration)
-            migration.version
-        }
-
-        connection.commit()
-        log.info("Successfully applied ${appliedMigrations.size} migrations")
-
-        return MigrationResult(
-            appliedCount = appliedMigrations.size,
-            migrations = appliedMigrations,
-        )
     }
 
     private fun ensureMigrationTable(connection: Connection) {

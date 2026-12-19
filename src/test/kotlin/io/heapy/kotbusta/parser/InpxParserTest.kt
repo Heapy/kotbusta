@@ -34,6 +34,31 @@ import kotlin.time.Instant
 @ExtendWith(DatabaseExtension::class)
 class InpxParserTest {
     @Test
+    fun `import refuses destructive foreign keys introduced after startup`(app: ApplicationModule) = runBlocking {
+        val tx = app.transactionProvider.value
+        tx.transaction(READ_WRITE) {
+            useTx { dsl ->
+                dsl.execute("CREATE TABLE local_notes (book_id REFERENCES books ON DELETE CASCADE)")
+                val _ = dsl.execute("INSERT INTO local_notes SELECT id FROM books")
+            }
+        }
+        val dir = app.booksDataPath.value
+        writeInpx(dir, (1..10).map { book(9000 + it, "Changed $it") })
+        val failure = assertThrows(IllegalStateException::class.java) {
+            runBlocking { app.inpxParser.value.parseAndImport(dir, ImportStats()) }
+        }
+        assertTrue(failure.message.orEmpty().contains("local_notes"), failure.message)
+        tx.transaction(READ_ONLY) {
+            useTx { dsl ->
+                assertEquals(10, dsl.fetchCount(BOOKS))
+                assertEquals(10, dsl.fetchValue("SELECT COUNT(*) FROM local_notes"))
+            }
+        }
+        assertEquals(0, countSynthetic(tx))
+        assertEquals(0, stagingTableCount(tx))
+    }
+
+    @Test
     fun `import replaces live catalog and is idempotent`(applicationModule: ApplicationModule) = runBlocking {
         val tx = applicationModule.transactionProvider.value
         val parser = applicationModule.inpxParser.value
