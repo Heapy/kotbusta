@@ -213,9 +213,15 @@ class ApplicationModule {
     }
 
     val inpxParser by bean {
+        val dropLimit = env["KOTBUSTA_IMPORT_MAX_DROP_PERCENT"]?.takeIf(String::isNotBlank)?.let {
+            requireNotNull(it.toIntOrNull()?.takeIf { value -> value in 0..100 }) {
+                "KOTBUSTA_IMPORT_MAX_DROP_PERCENT must be an integer from 0 to 100"
+            }
+        } ?: 20
         InpxParser(
             transactionProvider = transactionProvider.value,
             timeService = timeService.value,
+            maxDropPercent = dropLimit,
         )
     }
 

@@ -1,6 +1,8 @@
 package io.heapy.kotbusta.service
 
-import io.heapy.komok.tech.logging.Logger
+import io.heapy.kotbusta.model.ImportJob.JobStatus
+import io.heapy.kotbusta.model.ImportJob.JobStatus.AWAITING_CONFIRMATION
+import io.heapy.kotbusta.model.ImportJob.JobStatus.CANCELLED
 import io.heapy.kotbusta.model.ImportJob.JobStatus.COMPLETED
 import io.heapy.kotbusta.model.ImportJob.JobStatus.FAILED
 import io.heapy.kotbusta.model.ImportJob.JobStatus.RUNNING
@@ -9,10 +11,9 @@ import io.heapy.kotbusta.parser.InpxParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.file.Path
-import kotlin.concurrent.atomics.AtomicBoolean
-import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Clock
 
 class ImportJobService(
@@ -21,50 +22,77 @@ class ImportJobService(
     private val bookSearchService: BookSearchService,
     private val requestFeaturedRefresh: (() -> Unit)? = null,
 ) {
-    private val stats = AtomicReference(ImportStats())
-    private val jobRunning = AtomicBoolean(false)
+    @Volatile
+    private var current = ImportStats()
 
-    private fun startJob(): Boolean {
-        val started = jobRunning
-            .compareAndSet(
-                expectedValue = false,
-                newValue = true,
-            )
+    fun stats(): ImportStats = current
 
-        if (started) {
-            stats.store(ImportStats())
+    @Synchronized
+    fun startImport(applicationScope: CoroutineScope): Boolean {
+        if (!applicationScope.isActive) return false
+        when (current.status.load()) {
+            RUNNING, AWAITING_CONFIRMATION -> return false
+            else -> Unit
         }
-
-        return started
+        val job = ImportStats()
+        current = job
+        launchJob(applicationScope, job) {
+            val review = inpxParser.importOrReview(booksDataPath, job)
+            if (review == null) {
+                COMPLETED
+            } else {
+                job.review.store(review)
+                job.addMessage("Confirm catalog replacement: ${review.previousBooks} → ${review.incomingBooks} books.")
+                AWAITING_CONFIRMATION
+            }
+        }
+        return true
     }
 
-    fun stats(): ImportStats = stats.load()
+    @Synchronized
+    fun resolveReview(applicationScope: CoroutineScope, id: String, approve: Boolean): Boolean {
+        val job = current
+        if (!applicationScope.isActive || job.status.load() != AWAITING_CONFIRMATION) return false
+        val review = job.review.load()?.takeIf { it.id == id } ?: return false
+        job.review.store(null)
+        launchJob(applicationScope, job) {
+            inpxParser.resolveReview(review, approve)
+            if (approve) COMPLETED else CANCELLED
+        }
+        return true
+    }
 
-    fun startImport(applicationScope: CoroutineScope): Boolean {
-        return if (startJob()) {
-            applicationScope.launch(Dispatchers.IO) {
-                val jobStats = stats.load()
-                jobStats.status.store(RUNNING)
-                try {
-                    startDataImport(jobStats)
-                    jobStats.status.store(COMPLETED)
-                    jobStats.completedAt.store(Clock.System.now())
-                    jobStats.addMessage("Import completed successfully. Rebuilding the Lucene index.")
-                } catch (e: Exception) {
-                    jobStats.status.store(FAILED)
-                    jobStats.addMessage("Error importing data: ${e.message}", e)
-                    if (e is CancellationException) throw e
-                    return@launch
-                } finally {
-                    jobRunning.store(false)
-                }
-
-                rebuildAfterImport(jobStats)
+    private fun launchJob(scope: CoroutineScope, job: ImportStats, action: suspend () -> JobStatus) {
+        job.status.store(RUNNING)
+        scope.launch(Dispatchers.IO) {
+            val result = try {
+                action()
+            } catch (e: CancellationException) {
+                job.status.store(CANCELLED)
+                throw e
+            } catch (e: Exception) {
+                job.addMessage("Error importing data: ${e.message}", e)
+                FAILED
             }
-            true
-        } else {
-            log.warn("Another job is already running")
-            false
+            when (result) {
+                AWAITING_CONFIRMATION -> {
+                    job.status.store(result)
+                    return@launch
+                }
+                CANCELLED -> job.addMessage("Staged import discarded. The live catalog was preserved.")
+                COMPLETED -> job.addMessage("Import completed successfully. Rebuilding the Lucene index.")
+                else -> Unit
+            }
+            try {
+                if (result == COMPLETED) rebuildAfterImport(job)
+            } finally {
+                job.completedAt.store(Clock.System.now())
+                job.status.store(result)
+            }
+        }.invokeOnCompletion { error ->
+            if (error is CancellationException) {
+                val _ = job.status.compareAndSet(RUNNING, CANCELLED)
+            }
         }
     }
 
@@ -89,6 +117,4 @@ class ImportJobService(
             jobStats.addMessage("Lucene index rebuilt. LiveLib refresh requested.")
         }
     }
-
-    private companion object : Logger()
 }

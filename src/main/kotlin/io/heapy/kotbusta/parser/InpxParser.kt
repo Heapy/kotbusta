@@ -5,8 +5,11 @@ import io.heapy.kotbusta.database.TransactionContext
 import io.heapy.kotbusta.database.TransactionProvider
 import io.heapy.kotbusta.database.TransactionType.READ_WRITE
 import io.heapy.kotbusta.database.useTx
+import io.heapy.kotbusta.model.ImportReview
 import io.heapy.kotbusta.model.ImportStats
 import io.heapy.kotbusta.service.TimeService
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import migrations.verifyCatalogSchema
 import org.jooq.DSLContext
 import java.nio.file.Path
@@ -21,7 +24,12 @@ import kotlin.time.toKotlinInstant
 class InpxParser(
     private val transactionProvider: TransactionProvider,
     private val timeService: TimeService,
+    private val maxDropPercent: Int,
 ) {
+    init {
+        require(maxDropPercent in 0..100)
+    }
+
     private data class ParsedBook(
         val bookId: Int,
         val title: String,
@@ -38,6 +46,7 @@ class InpxParser(
     )
 
     private data class StagingTables(
+        val id: UUID,
         val books: String,
         val authors: String,
         val series: String,
@@ -65,10 +74,21 @@ class InpxParser(
         stats: ImportStats,
         createdAt: Instant = Clock.System.now(),
     ) {
+        val review = importOrReview(booksDataPath, stats, createdAt) ?: return
+        resolveReview(review, approve = false)
+        throw ImportAbortedException("Catalog shrink requires administrator confirmation")
+    }
+
+    /** A pending review owns the staging tables until the administrator decides. No transaction stays open. */
+    internal suspend fun importOrReview(
+        booksDataPath: Path,
+        stats: ImportStats,
+        createdAt: Instant = Clock.System.now(),
+    ): ImportReview? {
         val inpxFilePath = booksDataPath.resolve("flibusta_fb2_local.inpx")
         stats.addMessage("Starting INPX parsing from: $inpxFilePath")
 
-        val staging = newStagingTables()
+        val staging = stagingTables(UUID.randomUUID())
         val authorIds = HashMap<String, Int>()
         val seriesIds = HashMap<String, Int>()
         val genreIds = HashMap<String, Int>()
@@ -81,17 +101,20 @@ class InpxParser(
 
             ZipFile(inpxFilePath.toString()).use { zipFile ->
                 val entries = zipFile.entries().asSequence()
-                    .filter { it.name.endsWith(".inp") }
+                    .filter { !it.isDirectory && it.name.endsWith(".inp", ignoreCase = true) }
                     .sortedBy { it.name }
                     .toList()
 
                 stats.setInpFilesTotal(entries.size)
+                if (entries.isEmpty()) throw ImportAbortedException("The INPX contains no .inp files")
                 stats.addMessage("Found ${entries.size} .inp files to process")
 
                 entries.forEachIndexed { index, entry ->
                     stats.resetSequentialBookErrors()
                     stats.setCurrentInpFile(entry.name)
-                    val archiveName = entry.name.removeSuffix(".inp")
+                    val archiveName = entry.name.substringBeforeLast('.')
+                    val errorsBefore = stats.bookErrors.load()
+                    val deletedBefore = stats.booksDeleted.load()
                     val books = zipFile.getInputStream(entry)
                         .bufferedReader(Charsets.UTF_8)
                         .useLines { lines ->
@@ -99,6 +122,11 @@ class InpxParser(
                         }
                         .deduplicateByBookId(stats)
 
+                    if (books.isEmpty() && stats.bookErrors.load() > errorsBefore &&
+                        stats.booksDeleted.load() == deletedBefore
+                    ) {
+                        throw ImportAbortedException("No readable book records in ${entry.name}")
+                    }
                     if (books.isNotEmpty()) {
                         transactionProvider.transaction(READ_WRITE) {
                             persistToStaging(
@@ -118,18 +146,54 @@ class InpxParser(
                 stats.setCurrentInpFile(null)
             }
 
-            transactionProvider.transaction(READ_WRITE) {
-                swapLiveCatalog(staging)
-                dropStagingTables(staging)
+            if (stats.bookErrors.load().toLong() > stats.booksAdded.load().toLong() + stats.booksDeleted.load()) {
+                throw ImportAbortedException("More malformed records than readable book records")
             }
 
+            val review = transactionProvider.transaction(READ_WRITE) {
+                val counts = catalogCounts(staging)
+                stats.booksAdded.store(counts.incomingBooks)
+                val removed = counts.previousBooks - counts.incomingBooks
+                if (removed * 100L > counts.previousBooks.toLong() * maxDropPercent) {
+                    counts
+                } else {
+                    swapLiveCatalog(staging)
+                    dropStagingTables(staging)
+                    null
+                }
+            }
             stats.addMessage(
-                "INPX import completed: ${stats.booksAdded.load()} books, " +
+                "INPX parsed: ${stats.booksAdded.load()} unique books, " +
                     "${stats.booksDeleted.load()} deleted records skipped, ${authorIds.size} authors, " +
                     "${seriesIds.size} series, ${genreIds.size} genres",
             )
+            return review
         } catch (e: Exception) {
             stats.setCurrentInpFile(null)
+            bestEffortDrop(staging)
+            throw e
+        }
+    }
+
+    context(_: TransactionContext)
+    private fun catalogCounts(staging: StagingTables) = useTx { dsl ->
+        val counts = dsl.fetchSingle("SELECT (SELECT COUNT(*) FROM BOOKS), (SELECT COUNT(*) FROM ${staging.books})")
+        val incoming = counts.get(1, Int::class.java)
+        if (incoming == 0) throw ImportAbortedException("No books to import. The live catalog was preserved.")
+        ImportReview(staging.id.toString(), counts.get(0, Int::class.java), incoming)
+    }
+
+    internal suspend fun resolveReview(review: ImportReview, approve: Boolean) {
+        val staging = stagingTables(UUID.fromString(review.id))
+        try {
+            transactionProvider.transaction(READ_WRITE) {
+                if (approve) {
+                    check(catalogCounts(staging) == review) { "Catalog changed during review. Start a new import." }
+                    swapLiveCatalog(staging)
+                }
+                dropStagingTables(staging)
+            }
+        } catch (e: Exception) {
             bestEffortDrop(staging)
             throw e
         }
@@ -537,9 +601,10 @@ class InpxParser(
     context(_: TransactionContext)
     private fun cleanupStaleStagingTables() = useTx { dsl ->
         val staleTables = dsl
-            .resultQuery("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'IMPORT_%'")
+            .resultQuery("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'IMPORT_*'")
             .fetch("name", String::class.java)
             .filterNotNull()
+            .filter(STAGING_TABLE_NAME::matches)
 
         staleTables.forEach { table ->
             dsl.execute("DROP TABLE IF EXISTS ${quoteIdentifier(table)}")
@@ -553,7 +618,7 @@ class InpxParser(
         }
     }
 
-    private suspend fun bestEffortDrop(staging: StagingTables) {
+    private suspend fun bestEffortDrop(staging: StagingTables) = withContext(NonCancellable) {
         try {
             transactionProvider.transaction(READ_WRITE) {
                 dropStagingTables(staging)
@@ -563,10 +628,11 @@ class InpxParser(
         }
     }
 
-    private fun newStagingTables(): StagingTables {
-        val runId = UUID.randomUUID().toString().replace("-", "_").uppercase()
+    private fun stagingTables(id: UUID): StagingTables {
+        val runId = id.toString().replace("-", "_").uppercase()
         fun name(suffix: String) = quoteIdentifier("IMPORT_${runId}_$suffix")
         return StagingTables(
+            id = id,
             books = name("BOOKS"),
             authors = name("AUTHORS"),
             series = name("SERIES"),
@@ -604,7 +670,8 @@ class InpxParser(
             val language = parts.getOrNull(11) ?: "ru"
 
             val warnings = buildList {
-                if (bookId == null) add("Invalid bookId: $bookId")
+                // Lucene paginates from ID > 0. Never count an unindexable row as a live book.
+                if (bookId == null || bookId <= 0) add("Invalid bookId: ${parts[5]}")
                 if (fileSize == null) add("Invalid fileSize: $fileSize")
                 if (fileFormat == null) add("Invalid fileFormat: $fileFormat")
             }
@@ -713,6 +780,9 @@ class InpxParser(
     }
 
     private companion object : Logger() {
+        private val STAGING_TABLE_NAME = Regex(
+            "IMPORT_[0-9A-F]{8}(?:_[0-9A-F]{4}){3}_[0-9A-F]{12}_(?:BOOKS|AUTHORS|SERIES|GENRES|BOOK_AUTHORS|BOOK_GENRES)",
+        )
         private const val CHUNK_SIZE = 1000
         private val ARCHIVE_RANGE_REGEX = Regex(""".*?(\d+)-(\d+)$""")
     }

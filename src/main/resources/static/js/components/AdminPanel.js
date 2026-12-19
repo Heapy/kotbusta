@@ -5,7 +5,7 @@ import { api } from '../utils/api.js';
 function statusClass(status) {
   if (status === 'COMPLETED') return 'status-badge success';
   if (status === 'FAILED') return 'status-badge danger';
-  if (status === 'RUNNING') return 'status-badge warning';
+  if (status === 'RUNNING' || status === 'AWAITING_CONFIRMATION') return 'status-badge warning';
   return 'status-badge';
 }
 
@@ -63,6 +63,20 @@ export function AdminPanel() {
     }
   };
 
+  const resolveImport = async (review, approve) => {
+    if (approve && !confirm(`Replace the current catalog of ${review.previousBooks.toLocaleString()} books with ${review.incomingBooks.toLocaleString()} books?`)) return;
+    setStartingImport(true);
+    try {
+      const decision = approve ? 'confirm' : 'discard';
+      await api.post(`/api/admin/import/${encodeURIComponent(review.id)}/${decision}`);
+    } catch (err) {
+      alert(err.status === 409 ? 'This import has already been resolved.' : 'Failed to update import. ' + err.message);
+    } finally {
+      await loadJobStatus();
+      setStartingImport(false);
+    }
+  };
+
   const approveUser = async (userId) => {
     try {
       await api.post(`/api/admin/users/${userId}/approve`);
@@ -88,6 +102,7 @@ export function AdminPanel() {
   }
 
   const isRunning = jobStatus?.status === 'RUNNING';
+  const review = jobStatus?.status === 'AWAITING_CONFIRMATION' ? jobStatus.review : null;
   const processedFiles = jobStatus?.inpFilesProcessed || 0;
   const totalFiles = jobStatus?.inpFilesTotal || 0;
   const progressPercent = totalFiles > 0
@@ -107,8 +122,8 @@ export function AdminPanel() {
       h('button', {
         className: 'button primary',
         onClick: startImport,
-        disabled: isRunning || startingImport
-      }, isRunning ? 'Import Running...' : (startingImport ? 'Starting...' : 'Start Import'))
+        disabled: isRunning || startingImport || !!review
+      }, isRunning ? 'Import Running...' : (startingImport ? 'Working...' : 'Start Import'))
     ),
 
     h('section', { className: 'section' },
@@ -122,12 +137,31 @@ export function AdminPanel() {
       },
         h('div', { className: 'section-header' },
           h('div', null,
-            h('div', { className: 'item-title' }, 'Import Job'),
+            h('div', { className: 'item-title' }, 'Catalog update'),
             h('div', { className: 'item-subtitle' },
               'Started: ', new Date(jobStatus.startedAt).toLocaleString()
             )
           ),
-          h('span', { className: statusClass(jobStatus.status) }, jobStatus.status)
+          h('span', { className: statusClass(jobStatus.status) }, review ? 'Review required' : jobStatus.status)
+        ),
+
+        review && h('div', { className: 'form-panel', role: 'region', 'aria-label': 'Review catalog replacement' },
+          h('div', { className: 'item-title' }, 'The new catalog is smaller'),
+          h('div', { className: 'item-subtitle' },
+            `The current catalog has ${review.previousBooks.toLocaleString()} books. This import contains ${review.incomingBooks.toLocaleString()}. The current catalog is still live.`
+          ),
+          h('div', { className: 'toolbar' },
+            h('button', {
+              className: 'button',
+              disabled: startingImport,
+              onClick: () => resolveImport(review, false)
+            }, 'Discard import'),
+            h('button', {
+              className: 'button danger',
+              disabled: startingImport,
+              onClick: () => resolveImport(review, true)
+            }, 'Replace catalog')
+          )
         ),
 
         h('div', { className: 'import-progress' },
@@ -170,8 +204,8 @@ export function AdminPanel() {
             h('div', { className: 'metric-value' }, progressLabel)
           ),
           h('div', { className: 'metric' },
-            h('div', { className: 'metric-label' }, 'Added'),
-            h('div', { className: 'metric-value' }, jobStatus.booksAdded)
+            h('div', { className: 'metric-label' }, 'Books in import'),
+            h('div', { className: 'metric-value' }, jobStatus.booksAdded.toLocaleString())
           ),
           h('div', { className: 'metric' },
             h('div', { className: 'metric-label' }, 'Deleted'),
@@ -191,7 +225,7 @@ export function AdminPanel() {
 
         jobStatus.completedAt && h('div', {
           className: 'item-note completed-note'
-        }, 'Completed: ', new Date(jobStatus.completedAt).toLocaleString())
+        }, 'Finished: ', new Date(jobStatus.completedAt).toLocaleString())
       ),
 
       !jobStatus && h('div', {

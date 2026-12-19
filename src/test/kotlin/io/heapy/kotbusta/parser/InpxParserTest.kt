@@ -16,8 +16,12 @@ import io.heapy.kotbusta.jooq.tables.references.BOOKS
 import io.heapy.kotbusta.jooq.tables.references.BOOK_ENRICHMENT
 import io.heapy.kotbusta.jooq.tables.references.FEATURED_BOOKS
 import io.heapy.kotbusta.jooq.tables.references.GENRES
+import io.heapy.kotbusta.model.ImportJob.JobStatus
 import io.heapy.kotbusta.model.ImportStats
+import io.heapy.kotbusta.model.SearchQuery
+import io.heapy.kotbusta.service.ImportJobService
 import io.heapy.kotbusta.test.DatabaseExtension
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -33,6 +37,131 @@ import kotlin.time.Instant
 
 @ExtendWith(DatabaseExtension::class)
 class InpxParserTest {
+    @Test
+    fun `empty unusable and mostly malformed archives never replace the catalog`(app: ApplicationModule) = runBlocking {
+        val tx = app.transactionProvider.value
+        val dir = app.booksDataPath.value
+        val index = app.bookSearchService.value
+        index.rebuildNow()
+        val builtAt = index.status().lastSuccessfulBuild
+        val valid = rawBookLine(book(9001, "Survivor"))
+        var refreshes = 0
+        val jobs = ImportJobService(dir, app.inpxParser.value, index) { refreshes++ }
+        val cases = listOf(
+            listOf("collection.info" to listOf("metadata")),
+            listOf("empty.inp" to emptyList()),
+            listOf("bad.inp" to listOf("invalid", "invalid")),
+            listOf("zero.inp" to listOf(rawBookLine(book(0, "Invalid ID")))),
+            listOf("unindexable.inp" to (-9..0).map { rawBookLine(book(it, "Invalid ID $it")) }),
+            listOf("deleted.inp" to listOf(rawBookLine(book(9001, "Removed").copy(deleted = true)))),
+            listOf("mixed.inp" to listOf("invalid", valid, "invalid")),
+            listOf("ok.inp" to listOf(valid), "bad.inp" to listOf("invalid")),
+        )
+        for (entries in cases) {
+            writeRawInpxEntries(dir, entries)
+            coroutineScope { assertTrue(jobs.startImport(this)) }
+            assertEquals(JobStatus.FAILED, jobs.stats().status.load(), entries.toString())
+            assertEquals(10, tx.transaction(READ_ONLY) { useTx { it.fetchCount(BOOKS) } })
+            assertEquals(0, stagingTableCount(tx))
+            assertEquals(builtAt, index.status().lastSuccessfulBuild)
+        }
+        assertEquals(0, refreshes)
+        assertEquals(10L, index.search(SearchQuery("")).total)
+    }
+
+    @Test
+    fun `mixed case INP extension and exactly twenty percent decrease need no review`(app: ApplicationModule) = runBlocking {
+        val tx = app.transactionProvider.value
+        val dir = app.booksDataPath.value
+        writeInpxEntries(dir, listOf("Books.INP" to (9001..9008).map { book(it, "Title $it") }))
+        app.inpxParser.value.parseAndImport(dir, ImportStats())
+        assertEquals(8, countSynthetic(tx))
+        assertEquals("Books", archivePathForBook(tx, 9001))
+    }
+
+    @Test
+    fun `large decrease uses unique IDs and confirmation applies only the reviewed snapshot`(
+        app: ApplicationModule,
+    ) = runBlocking {
+        val tx = app.transactionProvider.value
+        val dir = app.booksDataPath.value
+        val index = app.bookSearchService.value
+        var refreshes = 0
+        val jobs = ImportJobService(dir, app.inpxParser.value, index) { refreshes++ }
+        writeInpx(dir, List(12) { book(9001, "Reviewed $it") })
+        coroutineScope { assertTrue(jobs.startImport(this)) }
+        val review = checkNotNull(jobs.stats().review.load())
+        assertEquals(JobStatus.AWAITING_CONFIRMATION, jobs.stats().status.load())
+        assertEquals(10, review.previousBooks)
+        assertEquals(1, review.incomingBooks)
+        assertEquals(1, jobs.stats().booksAdded.load())
+        assertEquals(0, countSynthetic(tx))
+        assertEquals(0, refreshes)
+        assertFalse(index.status().available)
+        assertFalse(jobs.startImport(this))
+        assertFalse(jobs.resolveReview(this, "stale", approve = true))
+        writeInpx(dir, listOf(book(9002, "Changed on disk")))
+        coroutineScope {
+            assertTrue(jobs.resolveReview(this, review.id, approve = true))
+            assertFalse(jobs.resolveReview(this, review.id, approve = true))
+        }
+        assertEquals(JobStatus.COMPLETED, jobs.stats().status.load())
+        assertEquals(listOf("Reviewed 11"), syntheticTitles(tx))
+        assertEquals(1, refreshes)
+        assertEquals(1L, index.search(SearchQuery("Reviewed")).total)
+        assertEquals(0, stagingTableCount(tx))
+    }
+
+    @Test
+    fun `discarding a review or changing the live count leaves the old catalog in place`(app: ApplicationModule) =
+        runBlocking {
+            val tx = app.transactionProvider.value
+            val dir = app.booksDataPath.value
+            val jobs = app.importJobService.value
+            writeInpx(dir, listOf(book(9001, "Review me")))
+            coroutineScope { assertTrue(jobs.startImport(this)) }
+            val first = checkNotNull(jobs.stats().review.load())
+            coroutineScope { assertTrue(jobs.resolveReview(this, first.id, approve = false)) }
+            assertEquals(JobStatus.CANCELLED, jobs.stats().status.load())
+            assertEquals(0, stagingTableCount(tx))
+            assertEquals(10, tx.transaction(READ_ONLY) { useTx { it.fetchCount(BOOKS) } })
+            coroutineScope { assertTrue(jobs.startImport(this)) }
+            val second = checkNotNull(jobs.stats().review.load())
+            assertFalse(jobs.resolveReview(this, first.id, approve = true))
+            tx.transaction(READ_WRITE) { useTx { val _ = it.execute("DELETE FROM BOOKS WHERE ID = 1") } }
+            coroutineScope { assertTrue(jobs.resolveReview(this, second.id, approve = true)) }
+            assertEquals(JobStatus.FAILED, jobs.stats().status.load())
+            assertEquals(9, tx.transaction(READ_ONLY) { useTx { it.fetchCount(BOOKS) } })
+            assertEquals(0, countSynthetic(tx))
+            assertEquals(0, stagingTableCount(tx))
+        }
+
+    @Test
+    fun `a fresh service clears abandoned staging tables but preserves other import data`(app: ApplicationModule) =
+        runBlocking {
+            val tx = app.transactionProvider.value
+            val dir = app.booksDataPath.value
+            val jobs = app.importJobService.value
+            writeInpx(dir, listOf(book(9001, "Only one")))
+            coroutineScope { assertTrue(jobs.startImport(this)) }
+            val review = checkNotNull(jobs.stats().review.load())
+            assertEquals(6, stagingTableCount(tx))
+            tx.transaction(READ_WRITE) {
+                useTx { dsl ->
+                    val _ = dsl.execute("CREATE TABLE IMPORT_HISTORY AS SELECT 'keep me' AS label")
+                }
+            }
+            val restarted = ImportJobService(dir, app.inpxParser.value, app.bookSearchService.value)
+            assertFalse(restarted.resolveReview(this, review.id, approve = true))
+            writeInpx(dir, (9001..9010).map { book(it, "Fresh $it") })
+            coroutineScope { assertTrue(restarted.startImport(this)) }
+            assertEquals(JobStatus.COMPLETED, restarted.stats().status.load())
+            assertEquals(1, stagingTableCount(tx))
+            tx.transaction(READ_ONLY) {
+                useTx { dsl -> assertEquals("keep me", dsl.fetchValue("SELECT label FROM IMPORT_HISTORY")) }
+            }
+        }
+
     @Test
     fun `import refuses destructive foreign keys introduced after startup`(app: ApplicationModule) = runBlocking {
         val tx = app.transactionProvider.value
@@ -61,7 +190,7 @@ class InpxParserTest {
     @Test
     fun `import replaces live catalog and is idempotent`(applicationModule: ApplicationModule) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = Files.createTempDirectory("inpx-test-")
         val stats = ImportStats()
 
@@ -84,7 +213,7 @@ class InpxParserTest {
         applicationModule: ApplicationModule,
     ) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = applicationModule.booksDataPath.value
         val original = (1..7).map { book(9000 + it, "Title $it") }
         writeInpx(booksDir, original)
@@ -129,7 +258,7 @@ class InpxParserTest {
         applicationModule: ApplicationModule,
     ) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = Files.createTempDirectory("inpx-test-")
 
         writeInpx(booksDir, listOf(book(9001, "Alpha"), book(9002, "Beta"), book(9003, "Gamma")))
@@ -155,7 +284,7 @@ class InpxParserTest {
         applicationModule: ApplicationModule,
     ) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = Files.createTempDirectory("inpx-test-")
 
         writeInpxEntries(
@@ -193,7 +322,7 @@ class InpxParserTest {
         applicationModule: ApplicationModule,
     ) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = Files.createTempDirectory("inpx-test-")
 
         writeInpx(booksDir, listOf(book(9001, "Alpha"), book(9002, "Beta")))
@@ -217,7 +346,7 @@ class InpxParserTest {
         applicationModule: ApplicationModule,
     ) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = Files.createTempDirectory("inpx-test-")
 
         writeInpx(booksDir, listOf(book(9001, "Alpha"), book(9002, "Beta")))
@@ -248,24 +377,28 @@ class InpxParserTest {
         applicationModule: ApplicationModule,
     ) = runBlocking {
         val tx = applicationModule.transactionProvider.value
-        val parser = applicationModule.inpxParser.value
+        val parser = tinyCatalogParser(applicationModule)
         val booksDir = Files.createTempDirectory("inpx-test-")
         val invalidLines = List(60) { "not enough fields" }
+        val valid = (9001..9120).map { rawBookLine(book(it, "Valid $it")) }
 
         writeRawInpxEntries(
             booksDir,
             listOf(
-                "a-first.inp" to listOf(rawBookLine(book(9001, "Alpha"))) + invalidLines,
-                "b-second.inp" to invalidLines + listOf(rawBookLine(book(9002, "Beta"))),
+                "a-first.inp" to valid.take(60) + invalidLines,
+                "b-second.inp" to invalidLines + valid.drop(60),
             ),
         )
 
         parser.parseAndImport(booksDir, ImportStats())
 
-        assertEquals(2, countSynthetic(tx))
-        assertEquals(listOf("Alpha", "Beta"), syntheticTitles(tx))
+        assertEquals(120, countSynthetic(tx))
         assertEquals(0, stagingTableCount(tx))
     }
+
+    // These parser fixtures intentionally replace the ten seeded books with just two or three.
+    private fun tinyCatalogParser(app: ApplicationModule) =
+        InpxParser(app.transactionProvider.value, app.timeService.value, maxDropPercent = 100)
 
     private data class InpBook(
         val id: Int,

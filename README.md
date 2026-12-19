@@ -103,6 +103,8 @@ A modern web application for browsing, searching, and downloading books that usi
    - Login with Google using your admin email
    - Go to the Admin panel
    - Run the import process to index your book collection
+   - The INPX must contain a complete catalog. No INP files, zero importable books, an entirely malformed INP file or more malformed than readable records abort the import.
+   - If the unique book count drops by more than `KOTBUSTA_IMPORT_MAX_DROP_PERCENT` (default 20, range 0–100), the admin panel shows both counts. **Replace catalog** applies the staged snapshot. **Discard import** keeps the old catalog. A restart cancels pending reviews.
    - A completed import starts a Lucene rebuild. Once the new index is ready, Kotbusta refreshes the LiveLib list on the home page.
    - Books with unchanged IDs and titles keep their previous ratings while the refresh runs or if LiveLib is unavailable.
    - Setting `KOTBUSTA_FEATURED_WORKER_INTERVAL_MS=0` in the service environment disables both scheduled and post-import LiveLib requests.
@@ -190,6 +192,7 @@ A modern web application for browsing, searching, and downloading books that usi
 ### Admin Endpoints
 - `GET /api/admin/status` - Check admin rights status
 - `POST /api/admin/import` - Start book import process
+- `POST /api/admin/import/{id}/confirm` or `/discard` - Resolve the pending import using the `review.id` from `GET /api/admin/jobs`. A stale decision returns 409.
 - `GET /api/admin/jobs` - Get all import jobs and their status
 
 ## Development

@@ -175,6 +175,7 @@ class ImportJobServiceTest {
             "KOTBUSTA_EMBEDDING_MODEL_PATH" to "",
             "KOTBUSTA_FEATURED_WORKER_INTERVAL_MS" to intervalMs.toString(),
             "KOTBUSTA_FEATURED_WORKER_PAGE_COUNT" to "1",
+            "KOTBUSTA_IMPORT_MAX_DROP_PERCENT" to "50", // Replace ten seeded books with five LiveLib titles.
         ),
     )
 

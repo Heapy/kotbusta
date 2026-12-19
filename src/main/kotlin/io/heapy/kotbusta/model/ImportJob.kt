@@ -10,6 +10,13 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 @Serializable
+data class ImportReview(
+    val id: String,
+    val previousBooks: Int,
+    val incomingBooks: Int,
+)
+
+@Serializable
 data class ImportJob(
     val status: JobStatus,
     val messages: Map<Instant, String>,
@@ -22,10 +29,13 @@ data class ImportJob(
     val bookDeleted: Int,
     val startedAt: Instant,
     val completedAt: Instant? = null,
+    val review: ImportReview? = null,
 ) {
     enum class JobStatus {
         IDLE,
         RUNNING,
+        AWAITING_CONFIRMATION,
+        CANCELLED,
         COMPLETED,
         FAILED,
     }
@@ -36,6 +46,7 @@ class ImportStats {
     val message = ConcurrentHashMap<Instant, String>()
     val startedAt = AtomicReference(Clock.System.now())
     val completedAt = AtomicReference<Instant?>(null)
+    val review = AtomicReference<ImportReview?>(null)
     val inpFilesProcessed = AtomicInt(0)
     val inpFilesTotal = AtomicInt(0)
     val currentInpFile = AtomicReference<String?>(null)
@@ -100,4 +111,5 @@ fun ImportStats.toImportJob() = ImportJob(
     bookDeleted = booksDeleted.load(),
     startedAt = startedAt.load(),
     completedAt = completedAt.load(),
+    review = review.load(),
 )
