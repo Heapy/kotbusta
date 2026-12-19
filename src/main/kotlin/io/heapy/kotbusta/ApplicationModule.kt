@@ -1,5 +1,6 @@
 package io.heapy.kotbusta
 
+import Configuration
 import aws.sdk.kotlin.services.sesv2.SesV2Client
 import io.heapy.komok.tech.config.dotenv.dotenv
 import io.heapy.komok.tech.di.delegate.MutableBean
@@ -435,7 +436,7 @@ class ApplicationModule {
 
     val dbPath by bean {
         env["KOTBUSTA_DB_PATH"]
-            ?.let(::Path)
+            ?.let(Configuration::prepareDatabasePath)
             ?: error("KOTBUSTA_DB_PATH not configured")
     }
 
