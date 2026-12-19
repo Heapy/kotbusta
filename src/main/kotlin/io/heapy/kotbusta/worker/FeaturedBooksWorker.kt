@@ -220,10 +220,15 @@ class FeaturedBooksWorker(
             return false
         }
 
-        val normalizedCandidateAuthor = normalize(candidate.author)
+        val candidateTokens = normalize(candidate.author).split(' ')
         return book.authors.any { author ->
-            val surname = normalize(author).substringAfterLast(' ')
-            surname.isNotEmpty() && normalizedCandidateAuthor.contains(surname)
+            // INPX stores family name, given name and optional patronymic in
+            // that order. LiveLib commonly omits the patronymic.
+            val localTokens = normalize(author).split(' ')
+            val surname = localTokens.first()
+            val givenName = localTokens.getOrNull(1)
+            surname.isNotEmpty() && surname in candidateTokens &&
+                (givenName == null || givenName in candidateTokens)
         }
     }
 
