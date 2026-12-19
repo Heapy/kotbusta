@@ -141,24 +141,25 @@ class ApplicationModule {
             SecureRandom.getInstanceStrong()
         }
 
-        fun generateRandomKey(size: Int): String {
-            return ByteArray(size)
-                .also { random.nextBytes(it) }
-                .toHexString()
+        fun sessionKey(name: String, size: Int): String {
+            val configured = env[name]
+            if (configured.isNullOrBlank()) {
+                log.info("Generating a temporary $name. Set it explicitly to keep sessions across restarts.")
+                return ByteArray(size).also(random::nextBytes).toHexString()
+            }
+            require(configured.length % 2 == 0 && configured.matches(Regex("[0-9a-fA-F]+"))) {
+                "$name must contain complete hexadecimal bytes"
+            }
+            return configured
         }
 
-        val sessionSignKey = env["KOTBUSTA_SESSION_SIGN_KEY"]
-            ?: generateRandomKey(32).also {
-                log.info("Generated KOTBUSTA_SESSION_SIGN_KEY; set it explicitly to keep sessions across restarts")
-            }
-        val sessionEncryptKey = env["KOTBUSTA_SESSION_ENCRYPT_KEY"]
-            ?: generateRandomKey(16).also {
-                log.info("Generated KOTBUSTA_SESSION_ENCRYPT_KEY; set it explicitly to keep sessions across restarts")
-            }
-
+        val encryptionKey = sessionKey("KOTBUSTA_SESSION_ENCRYPT_KEY", 16)
+        require(encryptionKey.length in setOf(32, 48, 64)) {
+            "KOTBUSTA_SESSION_ENCRYPT_KEY must contain 32, 48 or 64 hexadecimal characters"
+        }
         SessionConfig(
-            secretSignKey = sessionSignKey,
-            secretEncryptKey = sessionEncryptKey,
+            secretSignKey = sessionKey("KOTBUSTA_SESSION_SIGN_KEY", 32),
+            secretEncryptKey = encryptionKey,
         )
     }
 
@@ -604,6 +605,7 @@ class ApplicationModule {
     }
 
     fun initialize() {
+        val _ = sessionConfig.value
         initializeDatabase()
         initializeSearchService()
         initializeKindleSendWorker()

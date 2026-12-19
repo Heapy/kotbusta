@@ -1,5 +1,6 @@
 package io.heapy.kotbusta.ktor.routes
 
+import io.heapy.kotbusta.ApplicationModule
 import io.heapy.kotbusta.module
 import io.heapy.kotbusta.test.DatabaseExtension
 import io.ktor.client.request.get
@@ -9,10 +10,50 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class HealthMetricsRoutesTest {
+    @Test
+    fun `blank session keys from Compose allow startup and issue temporary keys`() = testApplication {
+        val app = DatabaseExtension.createApplicationModule(
+            mapOf(
+                "KOTBUSTA_SESSION_SIGN_KEY" to "",
+                "KOTBUSTA_SESSION_ENCRYPT_KEY" to " ",
+                "KOTBUSTA_FEATURED_WORKER_INTERVAL_MS" to "0",
+            ),
+        )
+        try {
+            application { module(app) }
+            assertEquals(HttpStatusCode.OK, client.get("/health").status)
+            assertEquals(32, app.sessionConfig.value.secretSignKey.hexToByteArray().size)
+            assertEquals(16, app.sessionConfig.value.secretEncryptKey.hexToByteArray().size)
+        } finally {
+            app.close()
+        }
+    }
+
+    @Test
+    fun `configured session keys survive parsing and invalid settings identify only the variable`() {
+        val sign = "KOTBUSTA_SESSION_SIGN_KEY"
+        val encrypt = "KOTBUSTA_SESSION_ENCRYPT_KEY"
+        val keys = mapOf(sign to "ab".repeat(32), encrypt to "CD".repeat(16))
+        val app = ApplicationModule()
+        app.envOverrides.setValue(keys)
+        assertEquals(keys[sign], app.sessionConfig.value.secretSignKey)
+        assertEquals(keys[encrypt], app.sessionConfig.value.secretEncryptKey)
+
+        for ([variable, value] in listOf(sign to "not-hex!", sign to "abc", encrypt to "abcdef")) {
+            val invalid = ApplicationModule()
+            invalid.envOverrides.setValue(keys + (variable to value))
+            val error = assertThrows(IllegalArgumentException::class.java) { invalid.sessionConfig.value }
+            assertTrue(error.message.orEmpty().contains(variable))
+            assertFalse(error.message.orEmpty().contains(value))
+        }
+    }
+
     @Test
     fun `health is available without authentication`() = testApplication {
         val applicationModule = DatabaseExtension.createApplicationModule()
